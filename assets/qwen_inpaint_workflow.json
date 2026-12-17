@@ -1,0 +1,190 @@
+{
+  "1": {
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "Censor Studio: window image"
+    },
+    "inputs": {
+      "image": "{{image}}"
+    }
+  },
+  "2": {
+    "class_type": "LoadImageMask",
+    "_meta": {
+      "title": "Censor Studio: window mask"
+    },
+    "inputs": {
+      "image": "{{mask}}",
+      "channel": "red"
+    }
+  },
+  "3": {
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "Qwen-Image 2.1 model"
+    },
+    "inputs": {
+      "unet_name": "{{model_file}}",
+      "weight_dtype": "default"
+    }
+  },
+  "4": {
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "Qwen-Image text encoder"
+    },
+    "inputs": {
+      "clip_name": "{{clip_file}}",
+      "type": "qwen_image"
+    }
+  },
+  "5": {
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "Qwen-Image VAE"
+    },
+    "inputs": {
+      "vae_name": "{{vae_file}}"
+    }
+  },
+  "6": {
+    "class_type": "TextEncodeQwenImageEditPlus",
+    "_meta": {
+      "title": "Positive prompt + reference image"
+    },
+    "inputs": {
+      "clip": [
+        "4",
+        0
+      ],
+      "vae": [
+        "5",
+        0
+      ],
+      "image1": [
+        "1",
+        0
+      ],
+      "prompt": "{{prompt}}"
+    }
+  },
+  "7": {
+    "class_type": "TextEncodeQwenImageEditPlus",
+    "_meta": {
+      "title": "Negative prompt"
+    },
+    "inputs": {
+      "clip": [
+        "4",
+        0
+      ],
+      "vae": [
+        "5",
+        0
+      ],
+      "image1": [
+        "1",
+        0
+      ],
+      "prompt": "{{negative_prompt}}"
+    }
+  },
+  "8": {
+    "class_type": "ModelSamplingAuraFlow",
+    "_meta": {
+      "title": "Qwen flow shift"
+    },
+    "inputs": {
+      "model": [
+        "3",
+        0
+      ],
+      "shift": 3.1
+    }
+  },
+  "9": {
+    "class_type": "InpaintModelConditioning",
+    "_meta": {
+      "title": "Masked latent conditioning"
+    },
+    "inputs": {
+      "positive": [
+        "6",
+        0
+      ],
+      "negative": [
+        "7",
+        0
+      ],
+      "vae": [
+        "5",
+        0
+      ],
+      "pixels": [
+        "1",
+        0
+      ],
+      "mask": [
+        "2",
+        0
+      ],
+      "noise_mask": true
+    }
+  },
+  "10": {
+    "class_type": "KSampler",
+    "_meta": {
+      "title": "Qwen-Image sampler"
+    },
+    "inputs": {
+      "model": [
+        "8",
+        0
+      ],
+      "positive": [
+        "9",
+        0
+      ],
+      "negative": [
+        "9",
+        1
+      ],
+      "latent_image": [
+        "9",
+        2
+      ],
+      "seed": {{seed}},
+      "steps": {{steps}},
+      "cfg": {{cfg}},
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": {{denoise}}
+    }
+  },
+  "11": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "10",
+        0
+      ],
+      "vae": [
+        "5",
+        0
+      ]
+    }
+  },
+  "12": {
+    "class_type": "SaveImage",
+    "_meta": {
+      "title": "Censor Studio output"
+    },
+    "inputs": {
+      "images": [
+        "11",
+        0
+      ],
+      "filename_prefix": "censor_studio"
+    }
+  }
+}

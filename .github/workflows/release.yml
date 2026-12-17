@@ -1,0 +1,81 @@
+name: Windows release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    env:
+      RUSTUP_TOOLCHAIN: nightly-2026-10-06
+      LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_TEST_OPT_LEVEL: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check release tag and build tools
+        run: |
+          $version = python -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])"
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a stable X.Y.Z workspace version' }
+          if ($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF_NAME -cne "v$version") {
+            throw "Tag does not match Cargo.toml: expected v$version"
+          }
+          if (!(Test-Path "$env:LIBCLANG_PATH\libclang.dll")) { throw 'Missing LLVM libclang' }
+          "$env:LIBCLANG_PATH" >> $env:GITHUB_PATH
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+      - name: Test workspace
+        run: cargo test --workspace --locked
+      - name: Build GUI and CLI
+        run: cargo -Ztrim-paths --config 'profile.release.trim-paths="all"' build --release --locked -p censor-app -p censor-cli
+      - name: Smoke-test release detection
+        run: python -B scripts/eval_mosaic.py
+      - name: Package verified runtime and create checksum
+        run: python -B scripts/package_windows.py --fetch-runtime
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-x64
+          path: |
+            target/portable/Censor-Studio-win64.zip
+            target/portable/Censor-Studio-win64.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: windows-x64
+      - name: Verify and publish without replacing existing releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          sha256sum --check Censor-Studio-win64.zip.sha256
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; leaving its assets intact."
+            exit 0
+          fi
+          gh release create "$TAG" --verify-tag --title "Censor Studio $TAG" \
+            --notes 'Extract the entire Windows x64 ZIP. Model weights are not included. See README.md or README.ru.md for setup.' \
+            --generate-notes Censor-Studio-win64.zip Censor-Studio-win64.zip.sha256

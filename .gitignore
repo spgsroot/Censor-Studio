@@ -1,0 +1,25 @@
+/target/
+/testdata/*
+!/testdata/page.png
+# Local working notes and machine-specific test runs.
+/docs/workflows/*
+!/docs/workflows/tokai_gt.json
+/.mcp.json
+/.env
+/.env.*
+/.ruff_cache/
+/vendor/gpui-macros/.cargo-ok
+/vendor/gpui-macros/.cargo_vcs_info.json
+__pycache__/
+*.pyc
+*.log
+.DS_Store
+.censor-versions/
+*.censor.json
+*.censor-mask.png
+*.censor-overlay.png
+*_decensored.*
+*.gguf
+*.safetensors
+*.pth
+*.pt

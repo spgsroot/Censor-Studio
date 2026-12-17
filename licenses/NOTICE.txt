@@ -1,0 +1,20 @@
+Censor Studio — Windows x64 distribution
+
+Original project code: MIT OR Apache-2.0. Separate terms apply to third-party
+components. The project licenses do not relicense proprietary runtimes or
+model weights. No model weights are distributed in this package.
+
+- Koharu and adapted Rust bindings: https://github.com/koharu-rs/koharu
+  (Koharu-MIT.txt). The tch bindings also include code from tch-rs
+  (tch-MIT.txt). Mosaic detector: see LICENSE-MOSAIC-DETECTOR.
+- GPUI and gpui-macros: https://github.com/zed-industries/gpui (Apache-2.0).
+  The vendored macro crate has local compatibility changes. Other Rust
+  dependencies and exact versions are listed in the source Cargo.lock.
+- stable-diffusion.cpp (stable-diffusion-MIT.txt), ggml (ggml-MIT.txt):
+  https://github.com/koharu-rs/diffusion/releases/tag/master-1236-da52b0f
+- The NVIDIA cuBLAS and cuBLASLt DLLs are provided solely for use with this
+  application. They remain subject to the NVIDIA CUDA Toolkit terms and
+  restrictions in NVIDIA-CUDA.txt. https://pypi.org/project/nvidia-cublas/13.0.0.19/
+- Microsoft Visual C++ runtime DLLs are Microsoft redistributables provided
+  for this application, not licensed as part of the project source code.
+  https://learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files

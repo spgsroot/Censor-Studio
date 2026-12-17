@@ -1,0 +1,92 @@
+[
+  {
+    "path": "testdata/page.png",
+    "regions": [
+      {
+        "kind": "mosaic",
+        "bbox": {
+          "x": 133,
+          "y": 205,
+          "width": 260,
+          "height": 252
+        }
+      }
+    ]
+  },
+  {
+    "path": "dataset:01__01.jpg",
+    "regions": []
+  },
+  {
+    "path": "dataset:02__02.jpg",
+    "regions": []
+  },
+  {
+    "path": "dataset:05__05.jpg",
+    "regions": []
+  },
+  {
+    "path": "dataset:42__42.jpg",
+    "regions": [
+      {
+        "kind": "black_bar",
+        "bbox": {
+          "x": 536,
+          "y": 1827,
+          "width": 335,
+          "height": 64
+        }
+      },
+      {
+        "kind": "black_bar",
+        "bbox": {
+          "x": 528,
+          "y": 1977,
+          "width": 300,
+          "height": 68
+        }
+      },
+      {
+        "kind": "black_bar",
+        "bbox": {
+          "x": 493,
+          "y": 2122,
+          "width": 410,
+          "height": 65
+        }
+      }
+    ]
+  },
+  {
+    "path": "dataset:53__53.jpg",
+    "regions": [
+      {
+        "kind": "black_bar",
+        "bbox": {
+          "x": 651,
+          "y": 1946,
+          "width": 180,
+          "height": 122
+        }
+      },
+      {
+        "kind": "black_bar",
+        "bbox": {
+          "x": 649,
+          "y": 2164,
+          "width": 189,
+          "height": 66
+        }
+      },
+      {
+        "kind": "black_bar",
+        "bbox": {
+          "x": 649,
+          "y": 2252,
+          "width": 183,
+          "height": 136
+        }
+      }
+    ]
+  }
+]

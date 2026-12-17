@@ -1,0 +1,59 @@
+Censor Studio — Quick start (Windows 10/11 x64)
+
+1. Extract the entire ZIP and run censor-studio.exe. Select Русский on the
+   tab bar for Russian, or English to switch back. The choice is remembered.
+2. Detection only: open Media. For local generation, choose Inpaint model →
+   Download and select. Allow 12.01 GB on NTFS and use an NVIDIA GPU with a
+   CUDA 13-compatible driver. Weights and Torch are not included.
+3. Files… or Folder… → Detect → Overlay → Inpaint → Result. Check the mask
+   before generation. Output defaults to <name>_decensored beside the source.
+4. Click Check for a 2×2 view: source and mask above, result and findings below.
+   Math works offline. Optional HADM checks need Python and separate weights.
+   Keep .censor-versions with the output to preserve masks and annotations.
+
+See README.md for the workflow and Pi modes, docs/artifact-qa.md for an
+example comparison and model setup. Use censor.exe for the CLI and MCP
+server. The Pi skill is in skills/censor-studio/SKILL.md. Downloads start
+only on request. For download sources and components see below.
+
+Censor Studio — быстрый старт (Windows 10/11 x64)
+
+Нажмите «Русский» справа от вкладок. Скриншоты и настройка Pi — в README.ru.md.
+
+1. Распакуйте весь архив, а не только EXE. Запустите censor-studio.exe.
+2. На вкладке «Модель Inpaint» нажмите «Скачать и выбрать».
+   По умолчанию выбран Qwen-Image 2.1 Omni Q4_K_M. Понадобится до 12,01 ГБ
+   на диске NTFS и доступ к huggingface.co. Папку можно сменить до загрузки.
+   Для нативного Inpaint в этой сборке нужна NVIDIA с драйвером для CUDA 13.
+3. После проверки файлов откроется «Медиа». Нажмите «Файлы…» или «Папка…»,
+   запустите детекцию, проверьте области и нажмите Inpaint. При первом
+   обращении загрузка весов в память может занять время.
+4. Нажмите «Проверка»: сверху — исходник и маска, снизу — результат
+   и подозрительные места. Математические проверки работают без Python.
+   Для HADM нужны Python и отдельные веса. Сохраните .censor-versions
+   рядом с результатом: там хранятся снимки файлов, масок и разметки.
+
+Схема работы и режимы Pi — в README.ru.md. Пример проверки 2×2
+и настройка дополнительных моделей — в docs/artifact-qa.md.
+
+Уже скачали модель? Нажмите «Выбрать GGUF…» и укажите основной файл
+qwen-image-2.1-step90000-*.gguf из семейства ChatR Labs Omni, затем
+«Проверить и выбрать» или «Скачать и выбрать». Отдельно выбирать
+LoRA, VAE, языковой энкодер и vision-проектор не нужно. Если готовый
+комплект уже найден, приложение откроет «Медиа» сразу.
+
+Загрузка прервалась? Выберите ту же папку и повторите. Не удаляйте .part.
+Модели по умолчанию: %LOCALAPPDATA%\censor-studio\models\qwen-2.1
+Настройки: %APPDATA%\censor-studio\config.json
+
+Для детекции модель Inpaint не нужна. В этой сборке без внешнего Torch
+доступна детекция на эвристиках. Приложение не включает веса моделей.
+
+Компоненты сборки: stable-diffusion.cpp (Koharu master-1236-da52b0f),
+NVIDIA cuBLAS 13.0.0.19, Microsoft Visual C++ x64 Runtime.
+Модели загружаются по вашему запросу из репозиториев Hugging Face:
+https://huggingface.co/chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized
+https://huggingface.co/chatrlabs/Qwen-Image-2.1-Uncensored-Omni-LoRA-v0.1
+https://huggingface.co/Comfy-Org/Qwen-Image-2.1
+https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF
+Условия использования моделей приведены на страницах их авторов.

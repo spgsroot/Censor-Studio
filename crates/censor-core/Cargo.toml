@@ -1,0 +1,33 @@
+[package]
+name = "censor-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Censorship detection and Qwen-Image 2.1 inpainting core"
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+dirs.workspace = true
+futures.workspace = true
+image.workspace = true
+imageproc.workspace = true
+koharu-torch = { path = "../../vendor/koharu-torch" }
+koharu-diffusion.workspace = true
+rayon.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

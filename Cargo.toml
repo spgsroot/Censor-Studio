@@ -1,0 +1,76 @@
+[workspace]
+members = [
+    "crates/censor-core",
+    "crates/censor-cli",
+    "crates/censor-app",
+    "vendor/koharu-torch",
+    "vendor/koharu-torch-sys",
+    "vendor/koharu-bindgen",
+    "vendor/koharu-diffusion",
+    "vendor/koharu-diffusion-sys",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["spgsroot"]
+readme = "README.md"
+homepage = "https://github.com/spgsroot/Censor-Studio#readme"
+repository = "https://github.com/spgsroot/Censor-Studio"
+description = "Minimalist censorship detection and Qwen-Image 2.1 inpainting studio"
+
+[workspace.dependencies]
+anyhow = "1.0.104"
+axum = "0.8.9"
+base64 = "0.22"
+bindgen = { version = "0.72.1", default-features = false, features = ["logging", "runtime"] }
+clap = { version = "4.6.6", features = ["derive"] }
+dirs = "7.0.0"
+futures = "0.3"
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+half = "2.7.1"
+image = "0.25.10"
+imageproc = "0.27.0"
+koharu-bindgen = { path = "vendor/koharu-bindgen" }
+koharu-diffusion = { path = "vendor/koharu-diffusion" }
+koharu-diffusion-sys = { path = "vendor/koharu-diffusion-sys" }
+koharu-torch-sys = { path = "vendor/koharu-torch-sys" }
+lazy_static = "1.5.0"
+libc = "0.2.189"
+libloading = "0.9.0"
+ndarray = "0.17.2"
+prettyplease = "0.3.0"
+proc-macro2 = "1.0.107"
+quote = "1.0.47"
+rand = "0.9.5"
+rayon = "1.12.0"
+reqwest = { version = "0.13.5", features = ["json", "multipart", "stream", "query"] }
+rfd = "0.15"
+safetensors = "0.8.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+sha2 = "0.10"
+syn = { version = "3.0.3", features = ["full"] }
+tempfile = "3.27.0"
+thiserror = "2.0.20"
+tokio = { version = "1.54.1", features = ["full"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+uuid = { version = "1.29.2", features = ["v4", "serde"] }
+walkdir = "2.5"
+zip = { version = "8.6.0", features = ["deflate"] }
+
+[patch.crates-io]
+# Rust 1.99 does not yet stabilize str::trim_prefix_suffix, used by gpui-macros 0.3.0.
+gpui-macros = { path = "vendor/gpui-macros" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.dev]
+opt-level = 1
