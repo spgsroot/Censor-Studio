@@ -80,6 +80,10 @@ async fn persists_decisions_across_reimport_and_requires_fresh_evidence() -> Res
     assert_eq!(first["counts"]["needs_review"], 1);
     assert_eq!(first["ready_to_report"], false);
     assert_eq!(first["rows"][0]["outside_different_pixels"], 0);
+    let row = &first["rows"][0];
+    assert_eq!(row["record_args"], json!({"media_id":s.id,"review_id":row["review_id"],"detectors":[]}));
+    let compact = s.audit("report").await?;
+    assert!(compact["rows"][0].get("record_args").is_none());
     assert!(s.decide(&first, "passed", false).is_err());
     s.decide(&first, "passed", true)?;
     assert!(s.decide(&first, "defective", true).is_err());
@@ -224,7 +228,9 @@ async fn conflicting_masks_do_not_inherit_approval_or_produce_sheets() -> Result
     s.decide(&r, "passed", true)?;
     let ids = std::slice::from_ref(&s.id);
     let map = crate::sheets::render(&s.engine, ids)?;
+    assert_eq!(map["layout"], json!(["source_1x", "result_1x"]));
     assert_eq!(map["sheets"][0]["rows"][0]["version_id"], s.version);
+    assert!(map["sheets"][0]["rows"][0].get("context_rect").is_none());
     fs::remove_dir_all(map["temporary_dir"].as_str().unwrap())?;
     s.engine.add_region(&s.id, NewRegion::default())?;
     let entry = s.engine.get_media(&s.id)?;

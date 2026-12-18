@@ -370,12 +370,12 @@ fn settings_schema() -> Value {
 fn tool_definitions() -> Vec<Value> {
     let mut add = schema(json!({
         "kind": {"type":"string","enum":["mosaic","black_bar","white_bar","manual"]},
-        "bbox":bbox_schema(), "polygon":polygon_schema(), "label":{"type":"string"},
+        "bbox":bbox_schema(), "polygon":polygon_schema(), "label":{"type":"string"}, "enabled":{"type":"boolean"},
         "prompt":{"type":"string"}, "confidence":{"type":"number"}, "settings": settings_schema()
     }), &[]);
     add["anyOf"] = json!([{"required":["bbox"]},{"required":["polygon"]}]);
     let mut patch = schema(add["properties"].clone(), &[]);
-    for key in ["enabled", "clear_prompt", "clear_label"] {
+    for key in ["clear_prompt", "clear_label"] {
         patch["properties"][key] = json!({"type":"boolean"});
     }
     let mut single = add.clone();
@@ -461,7 +461,7 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool("refine_region", "Preview tight polygons for isolated dark/white strips inside a loose bbox with margin. No edits. Empty means inconclusive. Apply reviewed polygons with kind manual.",
             schema(json!({"media_id":{"type":"string"},"bbox":bbox_schema()}), &["media_id","bbox"])),
-        tool("add_region", "Add a region with polygon OR bbox. Default manual fills the polygon or the entire bbox. Omit bbox with polygon.", single),
+        tool("add_region", "Add one tight shape per strip, never the surrounding object. Manual fills EVERY pixel inside the polygon or bbox. Omit bbox with polygon. enabled defaults to true; set false for drafts.", single),
         tool("update_region", "Patch a region by id or short_id. Providing a polygon without bbox recomputes its bounds.",
             schema(json!({"media_id":{"type":"string"},"region_id":{"type":"string"},"patch":patch}), &["media_id","region_id","patch"])),
         tool("update_regions_batch", "Validate all edits for one page before saving once. One update per region. Use {region_id,patch} or {add:{polygon:...}} for each edit.",
@@ -471,12 +471,12 @@ fn tool_definitions() -> Vec<Value> {
             ]}}}), &["media_id","edits"])),
         tool("audit_results", "Explicit IDs only. run (default): inspect verified live results once and persist QA locally. status: read only; report: compact read-only page and evidence summary; refresh: recheck and clear prior verdict. details:true returns cached findings in run/status/refresh. ready_to_report is NOT all_passed. No generation.",
             schema(json!({"media_ids":scoped_ids(64),"mode":{"type":"string","enum":["run","status","refresh","report"]},"details":{"type":"boolean"},"detectors":detectors}), &["media_ids"])),
-        tool("record_review", "Persist a visual decision for one unchanged live result. Use review_id and the same detector selection as audit_results. Never pass on scores alone. Include concrete evidence in note.",
+        tool("record_review", "Persist a visual decision for one unchanged live result. Copy audit_results rows[].record_args, add verdict, visual_checked and note. Never pass on scores alone. Include concrete evidence in note.",
             schema(json!({"media_id":{"type":"string"},"review_id":{"type":"string"},"detectors":detectors,"verdict":{"type":"string","enum":["passed","defective","unverified"]},"visual_checked":{"type":"boolean"},"note":{"type":"string","minLength":1,"maxLength":1000}}),
                 &["media_id","review_id","verdict","visual_checked","note"])),
         tool("rank_results", "Advisory order of 2-8 generated or derived versions for one image; excludes incomplete checks. Different masks may not be comparable. Never restores or approves.",
             schema(json!({"media_id":{"type":"string"},"version_ids":{"type":"array","minItems":2,"maxItems":8,"uniqueItems":true,"items":{"type":"string"}},"detectors":detectors}), &["media_id","version_ids"])),
-        tool("render_review_sheet", "Create temporary PNGs for 1-16 verified live results. Rows show source left / saved result right; inspect scale and use render_comparison for 1:1 detail. No model calls.",
+        tool("render_review_sheet", "Create temporary PNGs for 1-16 verified live results. Rows show only mask tiles with margin at native 1:1: source on the left, saved result on the right. Review every sheet. No model calls.",
             schema(json!({"media_ids":scoped_ids(16)}), &["media_ids"])),
         tool("render_comparison", "Inspect and write a new temporary 2x2 PNG: source, effective mask / result, findings. Optional bbox for 1:1 crop. See comparison.output.", comparison),
         tool(
@@ -504,7 +504,7 @@ fn tool_definitions() -> Vec<Value> {
             schema(json!({"media_id":{"type":"string"},"version_id":{"type":"string"}}), &["media_id","version_id"])),
         tool(
             "preview_plan",
-            "Compute inpainting windows without running a backend: bboxes, merged region ids, final prompt, negative prompt and effective per-region settings. Use this to verify prompt overrides and window merging.",
+            "Compute inpainting windows without running a backend: bboxes, merged region ids, final prompt, negative prompt and effective per-region settings. Check mask_check.blocked_at (null required), prompt overrides and window merging. Windows are not masks.",
             schema(json!({"media_id": {"type": "string"}}), &["media_id"]),
         ),
         tool(
@@ -625,7 +625,8 @@ async fn call_tool(engine: &Engine, name: &str, args: Value) -> Result<Value> {
         "status" => {
             let mut status = engine.status();
             status["server_version"] = json!(SERVER_VERSION);
-            status["capabilities"] = json!({"review_report":true,"verified_candidates":true});
+            status["capabilities"] = json!({"review_report":true,"verified_candidates":true,
+                "native_review_tiles":true,"mask_guard":true,"lossless_auto":true,"record_args":true});
             Ok(status)
         }
         "get_config" => Ok(serde_json::to_value(engine.config())?),
@@ -844,7 +845,8 @@ async fn call_tool(engine: &Engine, name: &str, args: Value) -> Result<Value> {
         "preview_plan" => {
             let media_id = required_str(&args, "media_id")?;
             let windows = engine.preview_plan(&media_id)?;
-            Ok(json!({"media_id": media_id, "window_count": windows.len(), "windows": windows}))
+            let check = engine.mask_check(&media_id)?;
+            Ok(json!({"media_id": media_id, "window_count": windows.len(), "windows": windows, "mask_check": check}))
         }
         "inpaint_media" => {
             let media_id = required_str(&args, "media_id")?;
@@ -1085,6 +1087,55 @@ mod tests {
         let listed = call_tool(&engine,"get_regions",json!({"media_id":id})).await?;
         assert_eq!(listed["regions"][0]["short_id"],"R02");
         assert_eq!(listed["regions"][0]["id"],ok["regions"][1]["id"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reject_broad_manual_edit_and_keep_jpeg_gap_exact_in_auto_png() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = AppConfig::default();
+        cfg.qwen.backend = "fill".into();
+        let engine = Engine::with_config(cfg);
+        let source = dir.path().join("strips.jpg");
+        image::GrayImage::from_fn(160, 96, |x, y| {
+            let ink = (16..144).contains(&x) && ((36..42).contains(&y) || (48..54).contains(&y));
+            image::Luma([if ink { 0 } else { 190 }])
+        }).save(&source)?;
+        let id = engine.add_paths(std::slice::from_ref(&source))?.media[0].id.clone();
+        let args = json!({"media_id":id});
+        let rect = |y, height| json!({"x":16,"y":y,"width":128,"height":height});
+        let draft = call_tool(&engine, "add_region", json!({
+            "media_id":id, "bbox":rect(32,26), "enabled":false
+        })).await?;
+        assert_eq!(draft["region"]["enabled"], false);
+        let key = &draft["region"]["short_id"];
+        call_tool(&engine, "update_region", json!({
+            "media_id":id,"region_id":key,"patch":{"enabled":true}
+        })).await?;
+        let plan = call_tool(&engine, "preview_plan", args.clone()).await?;
+        assert_eq!(plan["mask_check"]["reason"], "manual_mask_covers_contrasting_detail");
+        let failed = call_tool(&engine, "inpaint_media", args.clone()).await.unwrap_err();
+        assert!(format!("{failed:#}").contains("broad manual mask"));
+        let out = dir.path().join("strips_decensored.png");
+        assert!(!out.exists());
+        call_tool(&engine, "update_regions_batch", json!({"media_id":id,"edits":[
+            {"region_id":key,"patch":{"enabled":false}},
+            {"add":{"bbox":rect(36,6),"enabled":true}}, {"add":{"bbox":rect(48,6)}}
+        ]})).await?;
+        let plan = call_tool(&engine, "preview_plan", args.clone()).await?;
+        assert_eq!(plan["mask_check"]["manual_pixels"], 128 * 12);
+        assert!(plan["mask_check"]["blocked_at"].is_null());
+        call_tool(&engine, "inpaint_media", args).await?;
+        let original = crate::media::decode_image(&source)?.into_rgb8();
+        let result = crate::media::decode_image(&out)?.into_rgb8();
+        assert_eq!(original.dimensions(), result.dimensions());
+        let mask = engine.effective_mask(&id)?;
+        assert_ne!(original, result);
+        for (x, y, px) in original.enumerate_pixels() {
+            if mask[(x,y)][0] == 0 || (42..48).contains(&y) {
+                assert_eq!(*px, result[(x,y)], "changed at {x},{y}");
+            }
+        }
         Ok(())
     }
 

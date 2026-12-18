@@ -9,7 +9,8 @@ use crate::{BBox, media, versions};
 const EDGE: u32 = 512;
 const PAD: u32 = 48;
 const GAP: u32 = 4;
-const PAGE_ROWS: usize = 8;
+const PAGE_ROWS: usize = 3;
+const MAX_ROWS: usize = 128;
 
 // Tighten each occupied cell independently, including faint and isolated pixels.
 fn bounds(mask: &GrayImage, cell: BBox) -> Option<BBox> {
@@ -45,10 +46,9 @@ fn crops(mask: &GrayImage) -> Result<Vec<BBox>> {
         },
     )
     .context("empty generated mask")?;
-    // Split wide spans instead of shrinking distant edits into a single overview.
-    // At most four rows per ID, regardless of component count.
-    let cols = if active.width > EDGE { 2 } else { 1 };
-    let rows = if active.height > EDGE { 2 } else { 1 };
+    // Each occupied tile, including the surrounding seam, fits at 1:1.
+    let cols = active.width.div_ceil(EDGE - 2 * PAD);
+    let rows = active.height.div_ceil(EDGE - 2 * PAD);
     let mut boxes = Vec::new();
     for j in 0..rows {
         for i in 0..cols {
@@ -81,21 +81,6 @@ struct Row {
     version_id: String,
     source: RgbImage,
     result: RgbImage,
-}
-
-fn preview(image: &RgbImage, b: BBox) -> RgbImage {
-    let crop = imageops::crop_imm(image, b.x, b.y, b.width, b.height);
-    let edge = b.width.max(b.height);
-    if edge <= EDGE {
-        return crop.to_image();
-    }
-    let fit = |n: u32| ((n * EDGE + edge / 2) / edge).max(1);
-    imageops::resize(
-        &*crop,
-        fit(b.width),
-        fit(b.height),
-        imageops::FilterType::Triangle,
-    )
 }
 
 fn page(rows: &[Row], path: &Path) -> Result<Value> {
@@ -172,25 +157,32 @@ pub(crate) fn render(engine: &crate::Engine, media_ids: &[String]) -> Result<Val
         ensure!(mask.dimensions() == size, "mask dimensions changed: {id}");
         let boxes = crops(&mask).with_context(|| format!("invalid mask for {id}"))?;
         drop(mask);
-        // Retain previews only, never two full decoded images or a whole batch.
-        let previews = |path: &Path| -> Result<Vec<RgbImage>> {
-            let image = media::decode_image(path)?.into_rgb8();
-            ensure!(image.dimensions() == size, "image dimensions changed: {id}");
-            Ok(boxes.iter().map(|&b| preview(&image, b)).collect())
-        };
-        let sources = previews(&entry.path)?;
-        let results = previews(&result)?;
         ensure!(
-            versions::matched_version(&entry, &output)?.as_ref() == Some(&version),
-            "result changed while rendering: {id}"
+            sheets.len() * PAGE_ROWS + rows.len() + boxes.len() <= MAX_ROWS,
+            "more than {MAX_ROWS} native tiles; split the batch or inspect the full source and result manually"
         );
-        for ((bbox, source), result) in boxes.into_iter().zip(sources).zip(results) {
+        let source = media::decode_image(&entry.path)?.into_rgb8();
+        ensure!(
+            source.dimensions() == size,
+            "source dimensions changed: {id}"
+        );
+        let crop = |image: &RgbImage, b: BBox| {
+            imageops::crop_imm(image, b.x, b.y, b.width, b.height).to_image()
+        };
+        let tiles: Vec<_> = boxes.iter().map(|&b| crop(&source, b)).collect();
+        drop(source);
+        let result = media::decode_image(&result)?.into_rgb8();
+        ensure!(
+            result.dimensions() == size,
+            "result dimensions changed: {id}"
+        );
+        for (bbox, source) in boxes.into_iter().zip(tiles) {
             rows.push(Row {
                 bbox,
                 media_id: id.clone(),
                 version_id: version.clone(),
                 source,
-                result,
+                result: crop(&result, bbox),
             });
             if rows.len() == PAGE_ROWS {
                 sheets.push(page(
@@ -200,6 +192,11 @@ pub(crate) fn render(engine: &crate::Engine, media_ids: &[String]) -> Result<Val
                 rows.clear();
             }
         }
+        drop(result);
+        ensure!(
+            versions::matched_version(&entry, &output)?.as_ref() == Some(&version),
+            "result changed while rendering: {id}"
+        );
     }
     if !rows.is_empty() {
         sheets.push(page(
@@ -207,7 +204,9 @@ pub(crate) fn render(engine: &crate::Engine, media_ids: &[String]) -> Result<Val
             &dir.path().join(format!("sheet-{}.png", sheets.len())),
         )?);
     }
-    Ok(json!({"temporary_dir": dir.keep(), "sheets": sheets}))
+    Ok(
+        json!({"temporary_dir": dir.keep(), "layout":["source_1x","result_1x"], "sheets": sheets}),
+    )
 }
 
 #[cfg(test)]
@@ -224,7 +223,7 @@ mod tests {
             mask.put_pixel(x, y, Luma([1]));
         }
         let boxes = crops(&mask)?;
-        assert_eq!(boxes.len(), 4);
+        assert_eq!(boxes.len(), 3);
         for (x, y) in points {
             assert!(
                 boxes
@@ -237,16 +236,14 @@ mod tests {
     }
 
     #[test]
-    fn maps_scaled_panels_without_overwrite() -> Result<()> {
+    fn large_masks_keep_native_scale_without_overview_and_no_overwrite() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("page.png");
-        let bbox = BBox {
-            x: 0,
-            y: 0,
-            width: 1024,
-            height: 64,
-        };
-        let panel = |color| preview(&RgbImage::from_pixel(1024, 64, Rgb(color)), bbox);
+        let boxes = crops(&GrayImage::from_pixel(2048, 64, Luma([255])))?;
+        assert_eq!(boxes.len(), 5);
+        assert!(boxes.iter().all(|b| b.width <= EDGE));
+        let bbox = boxes[1];
+        let panel = |color| RgbImage::from_pixel(bbox.width, bbox.height, Rgb(color));
         let rows = [Row {
             bbox,
             media_id: "m".into(),
@@ -257,11 +254,14 @@ mod tests {
         let map = page(&rows, &path)?;
         assert!(page(&rows, &path).is_err());
         let image = media::decode_image(&path)?.into_rgb8();
-        assert_eq!(image.dimensions(), (2 * EDGE + GAP, 32));
-        assert_eq!(map["rows"][0]["scale"]["x"], 0.5);
-        assert_eq!(map["rows"][0]["result_rect"]["x"], EDGE + GAP);
+        assert_eq!(image.dimensions(), (2 * bbox.width + GAP, 64));
+        assert_eq!(map["rows"][0]["scale"]["x"], 1.0);
+        assert!(map["rows"][0].get("context_rect").is_none());
+        assert_eq!(map["rows"][0]["source_rect"]["x"], 0);
+        let right = bbox.width + GAP;
+        assert_eq!(map["rows"][0]["result_rect"]["x"], right);
         assert_eq!(image.get_pixel(0, 0).0, [255, 0, 0]);
-        assert_eq!(image.get_pixel(EDGE + GAP, 0).0, [0, 0, 255]);
+        assert_eq!(image.get_pixel(right, 0).0, [0, 0, 255]);
         Ok(())
     }
 }

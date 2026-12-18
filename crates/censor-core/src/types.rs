@@ -184,7 +184,7 @@ pub struct DetectionConfig {
     pub threshold: f32,
     pub mask_grow: u32,
     pub mask_blur: f32,
-    /// Treat grow/blur as upper bounds for small connected components.
+    /// Preserve bar footprints; treat grow/blur as ceilings for mosaic components.
     pub adaptive_mask: bool,
     pub use_model: bool,
     pub model_path: Option<PathBuf>,
@@ -321,7 +321,7 @@ pub struct OutputConfig {
     /// `None` means next to the source image.
     pub dir: Option<PathBuf>,
     pub suffix: String,
-    /// "auto" keeps source extension when encodable, otherwise png; or
+    /// "auto" writes lossless WebP for WebP sources and PNG otherwise; or
     /// "png", "jpeg", "webp".
     pub format: String,
     pub jpeg_quality: u8,
@@ -335,7 +335,7 @@ impl Default for OutputConfig {
             dir: None,
             suffix: "_decensored".into(),
             format: "auto".into(),
-            jpeg_quality: 92,
+            jpeg_quality: 100,
             save_mask: true,
             save_overlay: true,
         }
@@ -411,6 +411,11 @@ pub struct AppConfig {
 
 impl AppConfig {
     pub fn config_path() -> PathBuf {
+        // Independent CLI/MCP processes need not share another job's output
+        // directory, hooks or backend settings. Never resolve relative to media.
+        if let Some(dir) = std::env::var_os("CENSOR_CONFIG_DIR").map(PathBuf::from).filter(|p| p.is_absolute()) {
+            return dir.join("config.json");
+        }
         dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("censor-studio")

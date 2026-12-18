@@ -18,6 +18,7 @@ pub mod eromanga_seg;
 pub mod hooks;
 pub mod inpaint;
 pub mod mask;
+mod mask_guard;
 pub mod mcp;
 pub mod media;
 pub mod model_pack;

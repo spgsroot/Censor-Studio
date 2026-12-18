@@ -58,6 +58,7 @@ impl Default for RegionPatch {
 #[serde(default, deny_unknown_fields)]
 pub struct NewRegion {
     pub kind: RegionKind,
+    pub enabled: bool,
     pub bbox: BBox,
     pub polygon: Option<Vec<[u32; 2]>>,
     pub label: Option<String>,
@@ -70,6 +71,7 @@ impl Default for NewRegion {
     fn default() -> Self {
         Self {
             kind: RegionKind::Manual,
+            enabled: true,
             polygon: None,
             bbox: BBox {
                 x: 0,
@@ -81,6 +83,28 @@ impl Default for NewRegion {
             prompt: None,
             confidence: None,
             settings: RegionSettings::default(),
+        }
+    }
+}
+
+fn same_export(source: &Path, dest: &Path) -> Result<bool> {
+    use std::io::Read;
+    if !dest.is_file() || dest.symlink_metadata()?.is_symlink() {
+        return Ok(false);
+    }
+    let (mut a, mut b) = (std::fs::File::open(source)?, std::fs::File::open(dest)?);
+    if a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut left, mut right) = ([0; 16384], [0; 16384]);
+    loop {
+        let n = a.read(&mut left)?;
+        if n == 0 {
+            return Ok(b.read(&mut right)? == 0);
+        }
+        b.read_exact(&mut right[..n])?;
+        if left[..n] != right[..n] {
+            return Ok(false);
         }
     }
 }
@@ -183,12 +207,7 @@ impl Engine {
             // Sidecars do not persist output paths, so rediscover an existing
             // inpaint result on disk (next to the source or in output.dir).
             if media.output_path.is_none() {
-                let candidate = media::output_path(
-                    &media.path,
-                    config.output.dir.as_deref(),
-                    &config.output.suffix,
-                    &config.output.format,
-                );
+                let candidate = media::review_path(&media.path, &config.output);
                 let same_as_source = candidate == media.path
                     || candidate
                         .canonicalize()
@@ -415,9 +434,10 @@ impl Engine {
                 .map(|value| value.to_string_lossy().into_owned());
             let mut dest = dir.join(&file_name);
             let mut collision = 0usize;
-            while used_dests
-                .get(&dest)
-                .is_some_and(|previous| previous != &source_key)
+            // Never truncate an unrelated existing file, including a symlink
+            // or hard link. Repeated exports of identical bytes are no-ops.
+            while used_dests.get(&dest).is_some_and(|previous| previous != &source_key)
+                || (dest.symlink_metadata().is_ok() && !same_export(&output_path, &dest)?)
             {
                 collision += 1;
                 let unique_name = match &extension {
@@ -427,12 +447,7 @@ impl Engine {
                 dest = dir.join(unique_name);
             }
             used_dests.insert(dest.clone(), source_key);
-            let same = output_path
-                .canonicalize()
-                .ok()
-                .zip(dest.canonicalize().ok())
-                .is_some_and(|(a, b)| a == b);
-            if same {
+            if same_export(&output_path, &dest)? {
                 skipped += 1;
                 exported.push(json!({
                     "media_id": summary.id,
@@ -442,15 +457,11 @@ impl Engine {
                 }));
                 continue;
             }
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::copy(&output_path, &dest).with_context(|| {
-                format!(
-                    "failed to copy {} to {}",
-                    output_path.display(),
-                    dest.display()
-                )
+            let mut staged = tempfile::NamedTempFile::new_in(&dir)?;
+            std::io::copy(&mut std::fs::File::open(&output_path)?, staged.as_file_mut())?;
+            staged.as_file().sync_all()?;
+            staged.persist_noclobber(&dest).with_context(|| {
+                format!("failed to copy {} to {}", output_path.display(), dest.display())
             })?;
             exported.push(json!({
                 "media_id": summary.id,
@@ -549,6 +560,7 @@ impl Engine {
             media.height
         );
         let mut region = Region::new(request.kind, request.bbox);
+        region.enabled = request.enabled;
         region.polygon = request.polygon;
         region.validate_polygon(media.width, media.height)?;
         region.label = request.label.or_else(|| Some(format!("{}-manual", request.kind.as_str())));
@@ -926,7 +938,23 @@ impl Engine {
 
     pub fn list_results(&self, id: &str) -> Result<Value> {
         let entry = self.get_media(id)?;
-        crate::versions::list(&entry, &self.result_location(&entry))
+        let output = self.result_location(&entry);
+        let mut history = crate::versions::list(&entry, &output)?;
+        if let Some(old) = media::legacy_jpeg(&entry.path, &self.config().output)
+            && old != output
+        {
+            match crate::versions::list(&entry, &old) {
+                Ok(list) if list["versions"].as_array().is_some_and(|v| !v.is_empty()) || old.is_file() => {
+                    history["legacy_jpeg"] = json!({
+                        "output_path":old, "versions":list["versions"],
+                        "note":"Separate history. Select JPEG output and reimport to access it; do not restore these IDs into PNG."
+                    });
+                }
+                Err(e) => history["legacy_jpeg"] = json!({"output_path":old,"error":format!("{e:#}")}),
+                _ => {}
+            }
+        }
+        Ok(history)
     }
 
     pub fn snapshot_result(&self, id: &str) -> Result<String> {
@@ -1031,6 +1059,9 @@ impl Engine {
         let before = stamp()?;
         let shared = self.shared_mask(id)?;
         let original = media::decode_image(&media.path)?;
+        if regions_need_guard(&media.regions) {
+            crate::mask_guard::check(&media.regions, &shared, &original.to_rgb8())?.require_safe()?;
+        }
         let engine = self.clone();
         let media_id = id.to_string();
         let job_id_owned = job_id.map(str::to_string);
@@ -1400,6 +1431,13 @@ impl Engine {
         selected
     }
 
+    pub(crate) fn mask_check(&self, id: &str) -> Result<crate::mask_guard::Check> {
+        let entry = self.get_media(id)?;
+        let shared = self.shared_mask(id)?;
+        let original = media::decode_image(&entry.path)?.into_rgb8();
+        crate::mask_guard::check(&entry.regions, &shared, &original)
+    }
+
     /// Returns a preview of planned windows for a media file without running
     /// the inpainting backend — useful for inspecting prompts and settings.
     pub fn preview_plan(&self, id: &str) -> Result<Vec<crate::types::Window>> {
@@ -1437,6 +1475,10 @@ impl Engine {
             "events": self.inner.events.read().unwrap().len(),
         })
     }
+}
+
+fn regions_need_guard(regions: &[Region]) -> bool {
+    regions.iter().any(|r| r.enabled && (r.kind == RegionKind::Manual || r.polygon.is_some()))
 }
 
 impl Default for Engine {
@@ -1776,6 +1818,14 @@ mod tests {
         let dest = export.join("page_decensored.png");
         assert!(dest.is_file(), "exported file must exist at {}", dest.display());
         assert_eq!(std::fs::read(&dest).unwrap(), std::fs::read(&output).unwrap());
+        assert_eq!(engine.export_outputs(Some(&export)).unwrap()["copied_count"], 0);
+        std::fs::remove_file(&dest).unwrap();
+        std::fs::hard_link(&source, &dest).unwrap();
+        let original = std::fs::read(&source).unwrap();
+        let report = engine.export_outputs(Some(&export)).unwrap();
+        assert_eq!(report["copied_count"], 1);
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        assert_eq!(std::fs::read(export.join("page_decensored_1.png")).unwrap(), std::fs::read(&output).unwrap());
     }
 
     #[test]
@@ -1820,6 +1870,35 @@ mod tests {
         assert!(second.is_file(), "expected {}", second.display());
         assert_eq!(std::fs::read(&first).unwrap(), std::fs::read(&output_a).unwrap());
         assert_eq!(std::fs::read(&second).unwrap(), std::fs::read(&output_b).unwrap());
+    }
+
+    #[test]
+    fn auto_export_rediscovers_legacy_jpeg_but_prioritizes_png() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("page.jpeg");
+        let legacy = dir.path().join("page_decensored.jpg");
+        let lossless = legacy.with_extension("png");
+        let image = RgbImage::from_pixel(32, 32, Rgb([77u8, 39, 72]));
+        image.save(&source)?;
+        image.save(&legacy)?;
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.output.jpeg_quality, 100);
+        let engine = Engine::with_config(cfg);
+        for path in [legacy, lossless.clone()] {
+            let entry = engine.add_paths(std::slice::from_ref(&source))?.media.remove(0);
+            let expected = entry.path.with_file_name(path.file_name().unwrap());
+            assert_eq!(entry.output_path.as_ref(), Some(&expected));
+            assert_eq!(crate::audit::destination(&engine, &entry)?, expected);
+            if !lossless.exists() {
+                engine.snapshot_result(&entry.id)?;
+                image.save(&lossless)?;
+            } else {
+                let history = engine.list_results(&entry.id)?;
+                assert_eq!(history["versions"], json!([]));
+                assert_eq!(history["legacy_jpeg"]["versions"].as_array().unwrap().len(), 1);
+            }
+        }
+        Ok(())
     }
 
     #[test]

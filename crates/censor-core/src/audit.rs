@@ -145,7 +145,7 @@ fn validate_ids(ids: &[String], min: usize, max: usize) -> Result<()> {
 // A server can outlive a settings change. Do not review a stale cached output path.
 pub(crate) fn destination(engine: &Engine, entry: &MediaFile) -> Result<PathBuf> {
     let cfg = engine.config().output;
-    let output = media::output_path(&entry.path, cfg.dir.as_deref(), &cfg.suffix, &cfg.format);
+    let output = media::review_path(&entry.path, &cfg);
     ensure!(
         entry.output_path.as_ref().is_none_or(|p| p == &output),
         "output location changed; reimport the source"
@@ -386,6 +386,13 @@ impl Ledger {
                 *row = summary;
             }
             row["media_id"] = json!(id);
+            // Echo the exact write key (including the requested profile, not
+            // resolved model names). Never mint or disclose it in a report.
+            if !report && row["status"] == "needs_review" {
+                row["record_args"] = json!({
+                    "media_id": id, "review_id": row["review_id"], "detectors": self.detectors
+                });
+            }
             let state = row["status"].as_str().context("missing audit status")?;
             *counts.entry(state.to_owned()).or_default() += 1;
             inspected += usize::from(row["cached"] == false);
@@ -439,10 +446,10 @@ impl Ledger {
         let _lock = self.lock(&version)?;
         let mut record = self
             .read(&version)?
-            .context("no audit for this version and detector profile")?;
+            .context("no audit for this version and detector profile; run audit_results with the same detectors, then use rows[].record_args")?;
         ensure!(
             record.review_id == token,
-            "stale review_id; check audit status"
+            "stale review_id; use audit_results mode=status for this ID and detector profile, not version_id or a placeholder"
         );
         ensure!(
             record.ready(),

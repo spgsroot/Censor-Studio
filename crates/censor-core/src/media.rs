@@ -80,15 +80,33 @@ pub fn output_path(
         .unwrap_or_else(|| "png".into());
     let ext = match format.to_ascii_lowercase().as_str() {
         "auto" => match source_ext.as_str() {
-            "jpg" | "jpeg" | "jpe" | "jfif" => "jpg".into(),
             "webp" => "webp".into(),
-            "png" => "png".into(),
             _ => "png".into(),
         },
         "jpeg" | "jpg" => "jpg".into(),
         other => other.to_string(),
     };
     dir.join(format!("{stem}{suffix}.{ext}"))
+}
+
+/// Pre-lossless auto JPEGs are for review/resume only. Never route a new
+/// auto write to the legacy encoder or copy JPEG bytes into a PNG history.
+pub(crate) fn legacy_jpeg(source: &Path, cfg: &crate::types::OutputConfig) -> Option<PathBuf> {
+    let ext = source.extension()?.to_str()?.to_ascii_lowercase();
+    if !cfg.format.eq_ignore_ascii_case("auto") || !matches!(ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif") {
+        return None;
+    }
+    let legacy = output_path(source, cfg.dir.as_deref(), &cfg.suffix, "jpeg");
+    (legacy != source && (!legacy.is_file() || legacy.canonicalize().ok() != source.canonicalize().ok()))
+        .then_some(legacy)
+}
+
+pub(crate) fn review_path(source: &Path, cfg: &crate::types::OutputConfig) -> PathBuf {
+    let dest = output_path(source, cfg.dir.as_deref(), &cfg.suffix, &cfg.format);
+    if !dest.exists() && let Some(old) = legacy_jpeg(source, cfg).filter(|p| p.is_file()) {
+        return old;
+    }
+    dest
 }
 
 pub fn decode_image(path: &Path) -> Result<DynamicImage> {
@@ -376,7 +394,9 @@ mod tests {
             "_decensored",
             "auto",
         );
-        assert_eq!(out, PathBuf::from("C:/tmp/foo_decensored.jpg"));
+        assert_eq!(out, PathBuf::from("C:/tmp/foo_decensored.png"));
+        assert_eq!(output_path(Path::new("foo.jpg"), None, "_d", "jpeg"), PathBuf::from("foo_d.jpg"));
+        assert_eq!(output_path(Path::new("foo.WEBP"), None, "_d", "auto"), PathBuf::from("foo_d.webp"));
         let out = output_path(Path::new("C:/tmp/foo.tif"), Some(Path::new("C:/out")), "_d", "auto");
         assert_eq!(out, PathBuf::from("C:/out/foo_d.png"));
     }

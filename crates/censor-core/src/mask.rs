@@ -30,13 +30,24 @@ pub fn postprocess(mask: &GrayImage, grow: u32, blur: f32) -> GrayImage {
     out
 }
 
-/// Adapt the padding of each raw component before unrelated regions can
-/// join. The configured grow and blur are ceilings, never minimum values.
+/// Bar detectors already include the stroke rim. Never dilate or blur their
+/// union: a long stroke must not turn its neighbours into writable pixels.
+/// Process only the mosaic layer, even where it touches a bar.
 pub fn postprocess_adaptive(layers: &DetectionLayers, grow: u32, blur: f32) -> GrayImage {
-    let mask = &layers.mask;
+    let Some(mask) = &layers.mosaic else { return layers.mask.clone() };
     if (grow == 0 && blur <= 0.0) || !mask.iter().any(|&v| v != 0) {
-        return mask.clone();
+        return layers.mask.clone();
     }
+    let mut out = pad_mosaic(mask, grow, blur);
+    for layer in [Some(&layers.dark), Some(&layers.white), layers.model.as_ref()].into_iter().flatten() {
+        for (dst, &src) in out.iter_mut().zip(layer.iter()) {
+            *dst = (*dst).max(src);
+        }
+    }
+    out
+}
+
+fn pad_mosaic(mask: &GrayImage, grow: u32, blur: f32) -> GrayImage {
     let labels = connected_components(mask, Connectivity::Eight, Luma([0]));
     let count = labels.iter().copied().max().unwrap_or(0) as usize;
     let mut components = vec![Stats::default(); count + 1];
@@ -44,11 +55,7 @@ pub fn postprocess_adaptive(layers: &DetectionLayers, grow: u32, blur: f32) -> G
         if label[0] == 0 {
             continue;
         }
-        let stats = &mut components[label[0] as usize];
-        stats.include(x, y);
-        if layers.mosaic.as_ref().is_some_and(|m| m.get_pixel(x, y)[0] > 0) {
-            stats.mosaic += 1;
-        }
+        components[label[0] as usize].include(x, y);
     }
 
     let mut small = vec![None; count + 1];
@@ -58,14 +65,8 @@ pub fn postprocess_adaptive(layers: &DetectionLayers, grow: u32, blur: f32) -> G
             continue;
         }
         let bbox = stats.bbox();
-        // Mosaic boundaries are already padded by half a tile. Scale by
-        // the short side. For a bar, length is more informative than width:
-        // a long, thin stroke still needs the full margin around its rim.
-        let limit = if stats.mosaic >= stats.area.div_ceil(2) {
-            bbox.width.min(bbox.height) as f32 / 14.0
-        } else {
-            bbox.width.max(bbox.height) as f32 / 10.0
-        };
+        // Mosaic boundaries are already padded by half a tile.
+        let limit = bbox.width.min(bbox.height) as f32 / 14.0;
         let radius = grow.min((limit.round() as u32).max(1));
         let sigma = blur.min((limit / 3.0).max(0.5));
         if radius == grow && sigma == blur {
@@ -478,9 +479,35 @@ mod tests {
         assert_eq!(extract_regions(&layers, &fixed, 48, 6).len(), 2);
         assert_eq!(adaptive.get_pixel(0, 0)[0], 255);
         assert_eq!(adaptive.get_pixel(80, 50)[0], 0);
-        assert_eq!(&adaptive.as_raw()[130 * 256..], &fixed.as_raw()[130 * 256..]);
+        assert_eq!(&adaptive.as_raw()[130 * 256..], &layers.dark.as_raw()[130 * 256..]);
         assert_eq!(postprocess_adaptive(&layers, 0, 0.0), layers.mask);
-        assert_eq!(postprocess_adaptive(&layers, 1, 0.0), postprocess(&layers.mask, 1, 0.0));
+        assert_eq!(postprocess_adaptive(&layers, 1, 0.0)[(80, 149)][0], 0);
+    }
+
+    #[test]
+    fn adaptive_bar_support_stays_exact_across_merges_and_mosaic_contact() {
+        let dark = GrayImage::from_fn(256, 96, |x, y| {
+            Luma([if (30..230).contains(&x) && (20..24).contains(&y) { 255 } else { 0 }])
+        });
+        let white = GrayImage::from_fn(256, 96, |x, y| {
+            Luma([if (30..230).contains(&x) && (27..31).contains(&y) { 255 } else { 0 }])
+        });
+        let mut layers = DetectionLayers {
+            mask: GrayImage::new(256, 96), mosaic: None, model: Some(dark.clone()), dark, white,
+        };
+        layers.mask = union_layers(&layers);
+        let bars = layers.mask.clone();
+        assert_eq!(postprocess_adaptive(&layers, 12, 4.0), bars);
+        layers.mosaic = Some(GrayImage::from_fn(256, 96, |x, y| Luma([if x < 30 && y < 40 {255} else {0}])));
+        layers.mask = union_layers(&layers);
+        let mask = postprocess_adaptive(&layers, 12, 4.0);
+        let regions = extract_regions(&layers, &mask, 48, 6);
+        let active = enabled_mask(&regions, &mask);
+        for y in 0..96 {
+            for x in 48..256 {
+                assert_eq!(active[(x,y)], bars[(x,y)]);
+            }
+        }
     }
 
     #[test]

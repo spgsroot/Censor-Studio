@@ -6,7 +6,9 @@ Censor Studio — Quick start (Windows 10/11 x64)
    Download and select. Allow 12.01 GB on NTFS and use an NVIDIA GPU with a
    CUDA 13-compatible driver. Weights and Torch are not included.
 3. Files… or Folder… → Detect → Overlay → Inpaint → Result. Check the mask
-   before generation. Output defaults to <name>_decensored beside the source.
+   before generation. Manual drafts start disabled. Keep gaps between strips
+   unmasked. Check the destination: auto writes <name>_decensored beside the
+   source by default, as lossless WebP for WebP inputs and PNG otherwise.
 4. Click Check for a 2×2 view: source and mask above, result and findings below.
    Math works offline. Optional HADM checks need Python and separate weights.
    Keep .censor-versions with the output to preserve masks and annotations.
@@ -28,8 +30,9 @@ Censor Studio — быстрый старт (Windows 10/11 x64)
    на диске NTFS и доступ к huggingface.co. Папку можно сменить до загрузки.
    Для нативного Inpaint в этой сборке нужна NVIDIA с драйвером для CUDA 13.
 3. После проверки файлов откроется «Медиа». Нажмите «Файлы…» или «Папка…»,
-   запустите детекцию, проверьте области и нажмите Inpaint. При первом
-   обращении загрузка весов в память может занять время.
+   запустите детекцию и проверьте области. Ручные черновики выключены.
+   Не закрывайте маской промежутки между полосами. Проверьте папку вывода
+   и нажмите Inpaint. Формат auto — WebP без потерь для WebP, иначе PNG.
 4. Нажмите «Проверка»: сверху — исходник и маска, снизу — результат
    и подозрительные места. Математические проверки работают без Python.
    Для HADM нужны Python и отдельные веса. Сохраните .censor-versions

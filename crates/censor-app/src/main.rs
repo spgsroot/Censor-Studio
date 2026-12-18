@@ -504,6 +504,7 @@ impl CensorApp {
         };
         let request = NewRegion {
             kind: RegionKind::Manual,
+            enabled: false,
             polygon: None,
             bbox: BBox {
                 x: 0,
@@ -518,7 +519,7 @@ impl CensorApp {
         };
         match self.engine.add_region(&media.id, request) {
             Ok(region) => {
-                self.status = tr!("Full-image region added. Adjust its bounds and prompt.", "Добавлен регион на всё изображение — поправьте bbox и промпт").into();
+                self.status = tr!("Disabled draft. Set a tight mask before enabling it.", "Черновик выключен. Уточните маску перед включением.").into();
                 self.selected_region = Some(region.id.clone());
                 self.reload_selected();
                 self.rebuild_previews();
@@ -2101,7 +2102,7 @@ impl CensorApp {
             )
             .child(self.input_row(cx, tr!("Suffix", "Суффикс"), "s_suffix", "_decensored"))
             .child(self.input_row(cx, tr!("Format", "Формат"), "s_format", "auto / png / jpeg / webp"))
-            .child(self.input_row(cx, tr!("JPEG quality", "Качество JPEG"), "s_jpeg_quality", "92"))
+            .child(self.input_row(cx, tr!("JPEG quality", "Качество JPEG"), "s_jpeg_quality", "100"))
             .child(
                 div()
                     .flex()
