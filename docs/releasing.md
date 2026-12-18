@@ -10,7 +10,7 @@ In **Actions → Desktop release → Run workflow**, select a branch. Three nati
 |---|---|---|---|
 | `windows-x64` | `windows-2025` | `Censor-Studio-win64.zip` | Extract ZIP, load bundled DLLs |
 | `linux-x64` | `ubuntu-24.04` | `Censor-Studio-linux-x64.tar.gz` | Open an X11 window under Xvfb; run extracted CLI |
-| `macos-arm64` | `macos-15` | `Censor-Studio-macos-arm64.tar.gz` | Verify arm64 and linker signatures, list dependencies, run extracted CLI |
+| `macos-arm64` | `macos-26` | `Censor-Studio-macos-arm64.tar.gz` | Verify arm64 and linker signatures, list dependencies, run extracted CLI |
 
 All use Rust nightly `2026-10-06`, libclang, Python 3.12 and `Cargo.lock`. CI sets `CARGO_PROFILE_RELEASE_LTO=off` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16` to bound linker memory. No GPU, credentials or model files are required. The Windows builder also uses Visual Studio's x64 redistributables.
 

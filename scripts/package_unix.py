@@ -35,8 +35,13 @@ Extract the entire archive and open a terminal in Censor-Studio.
   ./censor status --json   Inspect local resources
   ./censor-studio           Launch the GUI in a desktop session
 
-Models and external runtimes are not included. Some features require separate
-setup. Windows runtime instructions in the READMEs do not apply here.
+Linux: built on Ubuntu 24.04 with X11 and Wayland. If libxkbcommon-x11.so.0
+is missing, install libxkbcommon-x11-0 on Ubuntu. File dialogs use a desktop portal.
+macOS: Apple Silicon binaries, not a notarized app bundle.
+
+Models and external runtimes are not included. Use Media for heuristic detection.
+For generation configure ComfyUI or command; fill is a non-generative preview.
+Windows runtime instructions in the READMEs do not apply here.
 '''
 
 

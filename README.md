@@ -12,7 +12,7 @@ Find black bars, white strokes and pixelated areas in images, review the mask, t
 
 Download the matching `.tar.gz` above, check its SHA-256, extract it and open a terminal in `Censor-Studio`. Run `./censor-studio` for the GUI, `./censor status --json` for the CLI or `./censor mcp` for stdio. For detection, go to **Media → Files → Detect**. In the Windows examples below replace `censor.exe` with `./censor`.
 
-- **Linux**: built on Ubuntu 24.04, with X11 and Wayland. The GUI needs a desktop session, XKB, fontconfig, a Vulkan or OpenGL driver and a desktop portal for file dialogs.
+- **Linux**: built on Ubuntu 24.04, with X11 and Wayland. The GUI needs a desktop session, XKB, fontconfig, a Vulkan or OpenGL driver and a desktop portal for file dialogs. If `libxkbcommon-x11.so.0` is missing on Ubuntu, install `libxkbcommon-x11-0`.
 - **Mac**: Apple Silicon only. These are command-line executables, not a notarized `.app`. macOS may require approval in Privacy & Security. Only approve a verified download.
 - Both archives include heuristic detection, mask editing, mathematical QA and MCP, **not** CUDA, Torch, native diffusion or model weights. Choose `comfyui` or `command` in Settings for a separately configured backend, or `fill` for a non-generative preview. The Windows download wizard alone cannot enable native inference on Unix.
 

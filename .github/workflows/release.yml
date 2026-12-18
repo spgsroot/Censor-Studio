@@ -28,7 +28,7 @@ jobs:
             archive: Censor-Studio-linux-x64.tar.gz
             cli: censor
           - platform: macos-arm64
-            runner: macos-15
+            runner: macos-26
             archive: Censor-Studio-macos-arm64.tar.gz
             cli: censor
     runs-on: ${{ matrix.runner }}
