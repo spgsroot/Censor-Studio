@@ -35,7 +35,7 @@ struct Manifest {
     hashes: [Option<String>; 5],
 }
 
-fn hash(bytes: &[u8]) -> String {
+pub(crate) fn hash(bytes: &[u8]) -> String {
     let mut digest = Sha256::new();
     digest.update(bytes);
     format!("{:x}", digest.finalize())
@@ -238,7 +238,7 @@ impl Store {
         Ok(id)
     }
 
-    fn manifest(&self, id: &str) -> Result<Manifest> {
+    fn read_manifest(&self, id: &str) -> Result<Manifest> {
         ensure!(valid_id(id), "invalid version ID");
         let dir = self.root.join(id);
         let path = dir.join("manifest.bin");
@@ -248,7 +248,11 @@ impl Store {
         );
         let bytes = fs::read(path)?;
         ensure!(hash(&bytes) == id, "manifest checksum mismatch");
-        let manifest: Manifest = serde_json::from_slice(&bytes)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    fn manifest(&self, id: &str) -> Result<Manifest> {
+        let manifest = self.read_manifest(id)?;
         ensure!(
             manifest.location == self.location
                 && manifest.source == self.source
@@ -258,7 +262,7 @@ impl Store {
         Ok(manifest)
     }
 
-    fn load(&self, id: &str) -> Result<(Manifest, Files)> {
+    fn checked_bytes(&self, id: &str) -> Result<(Manifest, Files)> {
         let manifest = self.manifest(id)?;
         let dir = self.root.join(id);
         let mut files = Files::default();
@@ -273,6 +277,11 @@ impl Store {
             );
         }
         ensure!(files[4].is_some(), "missing effective mask");
+        Ok((manifest, files))
+    }
+
+    fn load(&self, id: &str) -> Result<(Manifest, Files)> {
+        let (manifest, files) = self.checked_bytes(id)?;
         self.validate(&files)?;
         Ok((manifest, files))
     }
@@ -307,17 +316,51 @@ pub(crate) fn matched_version(media: &MediaFile, output: &Path) -> Result<Option
         if !valid_id(&id) {
             continue;
         }
-        let Ok(m) = store.manifest(&id) else { continue };
-        if !m.generated || m.hashes[0].as_ref() != Some(&digest) {
+        // A damaged manifest could conceal a second, incompatible mask.
+        // Intact histories for prior source contents are merely unrelated.
+        let m = store.read_manifest(&id)?;
+        if m.location != store.location
+            || m.source != store.source
+            || m.dimensions != store.dimensions
+            || !m.generated
+            || m.hashes[0].as_ref() != Some(&digest)
+        {
             continue;
         }
         if matched.is_some() && mask_hash != m.hashes[4] {
             return Ok(None);
         }
         mask_hash = m.hashes[4].clone();
-        matched = Some(id);
+        // Directory enumeration order is not stable. Identical runs with the
+        // same mask must resolve consistently, including after a reconnect.
+        matched = matched.max(Some((m.created_at, id)));
     }
-    Ok(matched)
+    Ok(matched.map(|(_, id)| id))
+}
+
+/// Recheck the immutable payload even on a cache hit, without decoding images.
+/// A manual backup may pair the wrong mask with its output; never approve it.
+pub(crate) fn review_mask_hash(media: &MediaFile, output: &Path, id: &str) -> Result<String> {
+    let (m, _) = Store::open(media, output, false)?.checked_bytes(id)?;
+    ensure!(
+        m.generated && m.hashes[0].is_some(),
+        "expected a generated result"
+    );
+    m.hashes[4].clone().context("missing effective mask")
+}
+
+pub(crate) fn inspection_paths(
+    media: &MediaFile,
+    output: &Path,
+    id: &str,
+) -> Result<(PathBuf, PathBuf)> {
+    let store = Store::open(media, output, false)?;
+    ensure!(
+        store.load(id)?.1[0].is_some(),
+        "no output in this recovery version"
+    );
+    let dir = store.root.join(id);
+    Ok((dir.join(FILES[0]), dir.join(FILES[4])))
 }
 
 pub fn result_path(media: &MediaFile, output: &Path, id: &str) -> Result<PathBuf> {

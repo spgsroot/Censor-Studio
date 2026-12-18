@@ -817,7 +817,7 @@ dependencies = [
 
 [[package]]
 name = "censor-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "censor-core",
@@ -834,7 +834,7 @@ dependencies = [
 
 [[package]]
 name = "censor-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "censor-core",
@@ -848,7 +848,7 @@ dependencies = [
 
 [[package]]
 name = "censor-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3095,7 +3095,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "koharu-bindgen"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bindgen",
@@ -3108,7 +3108,7 @@ dependencies = [
 
 [[package]]
 name = "koharu-diffusion"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "image",
  "koharu-diffusion-sys",
@@ -3118,7 +3118,7 @@ dependencies = [
 
 [[package]]
 name = "koharu-diffusion-sys"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "koharu-bindgen",
@@ -3127,7 +3127,7 @@ dependencies = [
 
 [[package]]
 name = "koharu-torch"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "half",
  "image",
@@ -3143,7 +3143,7 @@ dependencies = [
 
 [[package]]
 name = "koharu-torch-sys"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "koharu-bindgen",

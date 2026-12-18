@@ -10,7 +10,73 @@ pub struct ArtifactReport {
     pub score: f32,
     pub findings: Vec<Finding>,
     pub outside_changed_pixels: u64,
+    /// Any decoded RGB difference, including small lossy encoding changes.
+    pub outside_different_pixels: u64,
     pub boundary_pairs: u64,
+    pub detail: ArtifactDetail,
+}
+
+/// Descriptive only: neither ratio contributes to the finding score.
+#[derive(Debug, Default, Serialize)]
+pub struct ArtifactDetail {
+    /// Inside/outside RMS tangential contrast at the result mask boundary.
+    pub sharpness_ratio: Option<f32>,
+    /// Fraction of strong exterior edges continued inside (0..=1).
+    pub continuity_ratio: Option<f32>,
+}
+
+#[derive(Default)]
+struct BoundarySamples {
+    inner_energy: f64,
+    outer_energy: f64,
+    edges: u64,
+    matches: u64,
+}
+
+// Mean absolute error between signed RGB steps, so reversed edges don't match.
+fn step_error(a: Rgb<u8>, b: Rgb<u8>, c: Rgb<u8>, d: Rgb<u8>) -> f32 {
+    let channel = |k: usize| {
+        let first = b[k] as i16 - a[k] as i16;
+        let second = d[k] as i16 - c[k] as i16;
+        first.abs_diff(second) as f32
+    };
+    (channel(0) + channel(1) + channel(2)) / 3.
+}
+
+impl BoundarySamples {
+    fn observe(
+        &mut self,
+        im: &RgbImage,
+        mask: &GrayImage,
+        (a, b): (Point, Point),
+        (c, d): (Point, Point),
+    ) {
+        let outer = diff(im[a], im[b]);
+        self.outer_energy += f64::from(outer).powi(2);
+        self.inner_energy += f64::from(diff(im[c], im[d])).powi(2);
+        if outer < 24. {
+            return;
+        }
+        self.edges += 1;
+        // Allow a one-pixel tangential shift for diagonal contours.
+        let (dx, dy) = (d.0 - c.0, d.1 - c.1);
+        let prev = (c.0.wrapping_sub(dx), c.1.wrapping_sub(dy));
+        let next = (d.0 + dx, d.1 + dy);
+        let inside = |p: Point| mask.get_pixel_checked(p.0, p.1).is_some_and(|v| v[0] != 0);
+        let aligned = |p, q| step_error(im[a], im[b], im[p], im[q]) <= outer * 0.5;
+        if aligned(c, d) || (inside(prev) && aligned(prev, c)) || (inside(next) && aligned(d, next))
+        {
+            self.matches += 1;
+        }
+    }
+
+    fn detail(self) -> ArtifactDetail {
+        ArtifactDetail {
+            sharpness_ratio: (self.outer_energy > 0.)
+                .then(|| (self.inner_energy / self.outer_energy).sqrt() as f32),
+            continuity_ratio: (self.edges > 0).then(|| self.matches as f32 / self.edges as f32),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -109,8 +175,11 @@ pub fn inspect(original: &RgbImage, result: &RgbImage, mask: &GrayImage) -> Resu
         score: 0.,
         findings: vec![],
         outside_changed_pixels: 0,
+        outside_different_pixels: 0,
         boundary_pairs: 0,
+        detail: ArtifactDetail::default(),
     };
+    let mut samples = BoundarySamples::default();
     // Local support rather than a global fraction: small defects on large pages matter.
     for y0 in (0..h).step_by(32) {
         for x0 in (0..w).step_by(32) {
@@ -122,6 +191,7 @@ pub fn inspect(original: &RgbImage, result: &RgbImage, mask: &GrayImage) -> Resu
                     let a = (x, y);
                     let inside = mask[a][0] != 0;
                     if !inside {
+                        report.outside_different_pixels += u64::from(original[a] != result[a]);
                         let delta = diff(original[a], result[a]);
                         if delta > 20. {
                             report.outside_changed_pixels += 1;
@@ -134,7 +204,7 @@ pub fn inspect(original: &RgbImage, result: &RgbImage, mask: &GrayImage) -> Resu
                             continue;
                         }
                         report.boundary_pairs += 1;
-                        let excess = boundary_excess(original, result, mask, a, b);
+                        let excess = edge_excess(original, result, mask, a, b);
                         if excess > 14. {
                             boundary.push(a, b, excess);
                         }
@@ -147,6 +217,12 @@ pub fn inspect(original: &RgbImage, result: &RgbImage, mask: &GrayImage) -> Resu
                             && (mask[c][0] != 0) == inside
                             && (mask[d][0] != 0) != inside
                         {
+                            let (outer, inner) = if inside {
+                                ((b, d), (a, c))
+                            } else {
+                                ((a, c), (b, d))
+                            };
+                            samples.observe(result, mask, outer, inner);
                             // A diagonal stroke may meet its continuation one pixel away.
                             // Discount that match rather than flagging every slanted line.
                             let imbalance = |im: &RgbImage| {
@@ -181,6 +257,7 @@ pub fn inspect(original: &RgbImage, result: &RgbImage, mask: &GrayImage) -> Resu
             texture.emit(&mut report, "texture_break", 2, 130.);
         }
     }
+    report.detail = samples.detail();
     for vertical in [false, true] {
         let (length, depth) = if vertical { (h, w) } else { (w, h) };
         let point = |t, n| if vertical { (n, t) } else { (t, n) };
@@ -247,11 +324,7 @@ pub fn inspect(original: &RgbImage, result: &RgbImage, mask: &GrayImage) -> Resu
                     let b = point(t, n + 1);
                     let mut added = 0.;
                     if mask[a][0] != 0 || mask[b][0] != 0 {
-                        added = if (mask[a][0] == 0) != (mask[b][0] == 0) {
-                            boundary_excess(original, result, mask, a, b)
-                        } else {
-                            diff(result[a], result[b]) - diff(original[a], original[b])
-                        };
+                        added = edge_excess(original, result, mask, a, b);
                         // Suppress repeated texture and smooth ramps, not isolated steps.
                         if added > 12. && n > 0 && n < depth - 2 {
                             added -= 0.35
@@ -297,6 +370,48 @@ pub fn inspect(original: &RgbImage, result: &RgbImage, mask: &GrayImage) -> Resu
     residual_strokes(original, result, mask, &mut report);
     residual_mosaic(original, result, mask, &mut report);
     Ok(report)
+}
+
+// Ignore modest retouching of a strong, co-located source line. Require
+// consistent signed steps on both sides along the tangent, not just a nearby edge.
+fn edge_excess(
+    original: &RgbImage,
+    result: &RgbImage,
+    mask: &GrayImage,
+    a: Point,
+    b: Point,
+) -> f32 {
+    let excess = if (mask[a][0] == 0) != (mask[b][0] == 0) {
+        boundary_excess(original, result, mask, a, b)
+    } else {
+        diff(result[a], result[b]) - diff(original[a], original[b])
+    };
+    if excess <= 12. {
+        return excess;
+    }
+    let contrast = diff(original[a], original[b]);
+    let tolerance = (contrast * 0.3).min(32.);
+    if contrast < 60. || step_error(original[a], original[b], result[a], result[b]) > tolerance {
+        return excess;
+    }
+    let (dx, dy) = (b.1 - a.1, b.0 - a.0);
+    for offset in [-2, -1, 1, 2] {
+        let shift = |p: Point| {
+            (
+                p.0.wrapping_add_signed(offset * dx as i32),
+                p.1.wrapping_add_signed(offset * dy as i32),
+            )
+        };
+        let (p, q) = (shift(a), shift(b));
+        if q.0 >= original.width()
+            || q.1 >= original.height()
+            || step_error(original[a], original[b], original[p], original[q]) > tolerance
+            || step_error(original[p], original[q], result[p], result[q]) > tolerance
+        {
+            return excess;
+        }
+    }
+    0.
 }
 
 // A solid prior occlusion can have a stronger edge than the seam replacing it.
@@ -689,7 +804,61 @@ mod tests {
         for x in 16..80 {
             b[(x, 24)] = Rgb([180; 3]);
         }
-        assert!(has(&inspect(&a, &b, &m).unwrap(), "texture_break"));
+        let intact = inspect(&a, &a, &m).unwrap();
+        let broken = inspect(&a, &b, &m).unwrap();
+        assert_eq!(intact.detail.continuity_ratio, Some(1.));
+        assert_eq!(broken.detail.continuity_ratio, Some(0.));
+        assert!(has(&broken, "texture_break"));
+    }
+
+    #[test]
+    fn local_blur_reduces_sharpness() {
+        let (flat, mask) = scene();
+        let empty = inspect(&flat, &flat, &mask).unwrap().detail;
+        assert_eq!(empty.sharpness_ratio, None);
+        assert_eq!(empty.continuity_ratio, None);
+        let sharp = RgbImage::from_fn(96, 80, |_, y| Rgb([if y % 4 < 2 { 60 } else { 180 }; 3]));
+        let mut blurred = sharp.clone();
+        for (x, y, p) in blurred.enumerate_pixels_mut() {
+            if mask[(x, y)][0] != 0 {
+                // Three-tap [1, 2, 1] / 4 on two-pixel stripes.
+                *p = Rgb([if y % 4 < 2 { 90 } else { 150 }; 3]);
+            }
+        }
+        assert_eq!(
+            inspect(&sharp, &sharp, &mask)
+                .unwrap()
+                .detail
+                .sharpness_ratio,
+            Some(1.)
+        );
+        assert_eq!(
+            inspect(&sharp, &blurred, &mask)
+                .unwrap()
+                .detail
+                .sharpness_ratio,
+            Some(0.5)
+        );
+    }
+
+    #[test]
+    fn modest_line_retouch_not_a_new_seam() {
+        let panel =
+            |tone| RgbImage::from_fn(64, 64, |x, _| Rgb([if x < 32 { 180 } else { tone }; 3]));
+        let mask = GrayImage::from_fn(64, 64, |x, _| Luma([u8::from(x >= 32)]));
+        let result = panel(60);
+        let old = inspect(&panel(80), &result, &mask).unwrap();
+        assert_eq!(old.boundary_pairs, 64);
+        for kind in ["boundary_gradient", "straight_seam"] {
+            assert!(!has(&old, kind));
+            assert!(has(&inspect(&panel(180), &result, &mask).unwrap(), kind));
+            assert!(has(&inspect(&panel(120), &result, &mask).unwrap(), kind));
+        }
+        let full = GrayImage::from_pixel(64, 64, Luma([1]));
+        assert!(!has(
+            &inspect(&panel(80), &result, &full).unwrap(),
+            "straight_seam"
+        ));
     }
     #[test]
     fn outside_tolerance_and_local_damage() {
@@ -703,6 +872,7 @@ mod tests {
         }
         let r = inspect(&a, &b, &m).unwrap();
         assert_eq!(r.outside_changed_pixels, 64);
+        assert_eq!(r.outside_different_pixels, 96 * 80 - 64 * 56);
         assert!(has(&r, "outside_mask"));
     }
     #[test]

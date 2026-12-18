@@ -34,14 +34,15 @@ Censor Studio находит чёрные и белые полосы и моза
 ```mermaid
 flowchart TD
     Source["Импорт исходника"] --> Exists{"Уже есть результат?"}
-    Exists -->|Да| QA["Проверить сохранённый результат и маску"]
+    Exists -->|Да| QA{"Эту версию уже одобрили с теми же проверками?"}
     Exists -->|Нет| Detect["Прочитать разметку или найти полосы и мозаику"]
     Detect --> Mask["Проверить наложение и уточнить контуры"]
     Mask --> Plan{"Маска одобрена и есть окна?"}
     Plan -->|Нет| Skip["Пропустить и указать причину"]
     Plan -->|Да| Generate["Запустить Inpaint от исходника и сохранить"]
     Generate --> QA
-    QA --> Visual["Изучить находки и сравнить в масштабе 1:1"]
+    QA -->|Да| Report
+    QA -->|Нет| Visual["Изучить находки, сравнить 1:1 и записать вердикт"]
     Visual --> Repair{"Дефект подтверждён и есть запрос на правку?"}
     Repair -->|Нет| Report["Сообщить вердикт без перезаписи"]
     Repair -->|Да| Backup["Проверить резервную копию до правок"]
@@ -79,7 +80,7 @@ New-Item -ItemType Directory -Force $skills | Out-Null
 Copy-Item -Recurse -Force .\skills\censor-studio $skills
 ```
 
-Добавьте запись `censor-studio` из [раздела MCP](#mcp) в `mcpServers` файла `%USERPROFILE%\.pi\agent\mcp-adapter.json`, сохранив другие серверы. Укажите абсолютный путь к **`censor.exe`**, а не к `censor-studio.exe`. Перезапустите Pi. Команда `/mcp-adapter reconnect censor-studio` должна показать **37 инструментов и 7 ресурсов**. После правок только скилла достаточно `/reload`. Сервер stdio хранит собственный список файлов в памяти, не делит его с GUI и перечитывает настройки после переподключения.
+Добавьте запись `censor-studio` из [раздела MCP](#mcp) в `mcpServers` файла `%USERPROFILE%\.pi\agent\mcp-adapter.json`, сохранив другие серверы. Укажите абсолютный путь к **`censor.exe`**, а не к `censor-studio.exe`. Перезапустите Pi. Команда `/mcp-adapter reconnect censor-studio` должна показать **41 инструмент и 7 ресурсов**. После правок только скилла достаточно `/reload`. Сервер stdio хранит собственный список файлов в памяти, не делит его с GUI и перечитывает настройки после переподключения.
 
 ## Пример на `1.png`
 
@@ -146,6 +147,15 @@ Copy-Item -Recurse -Force .\skills\censor-studio $skills
 Для автоматического выбора HADM в CLI нужен `--detectors auto`. Автовыбор отключается через `CENSOR_QA_AUTO=0` или `detectors:[]` в MCP. Веса для проверки не скачиваются автоматически. **Нулевой балл не гарантирует качество.** Сравните края и содержимое каждой области с оригиналом в масштабе 1:1. Отдельно отметьте дефекты и участки, которые не удалось проверить.
 
 **Перед исправлением.** Найдите предыдущую версию через `list_results` или вызовите `snapshot_result` до изменения старой разметки. Без резервной копии остановитесь. После правок проверьте маску и `preview_plan`, затем сравните обе версии через `compare_results` и визуально. Для отката используйте `restore_result`, а не копирование одной картинки. Снимки в `.censor-versions` рядом с результатом содержат приватные данные и не очищаются автоматически. [Настройка, примеры запросов и сравнение детекторов](docs/artifact-qa.md).
+
+**Как продолжить проверку папки после перезапуска Pi**
+
+1. Импортируйте нужные страницы. `audit_results` принимает от 1 до 64 явных `media_ids`. В режиме `status` он только читает журнал, в `run` проверяет недостающие версии. `refresh` сбрасывает предыдущий вердикт и запускает проверку заново. Не используйте его для обычного продолжения.
+2. Для `needs_review` откройте листы `render_review_sheet`: слева исходник, справа результат. Уменьшенные фрагменты проверьте отдельно через `render_comparison` в масштабе 1:1. Отношение резкости и непрерывность контуров в `math.detail` помогают заметить размытие, но не заменяют просмотр.
+3. Передайте `review_id`, вердикт, `visual_checked` и пояснение в `record_review`. Смена версии или набора проверок не переносит одобрение. `rank_results` сортирует 2–8 вариантов, но не подменяет результат.
+4. Когда `ready_to_report:true`, сообщите итоги по выбранным ID, включая ошибки и непроверенные страницы. Только `all_passed:true` означает, что все выбранные результаты одобрены. Проверьте, что охвачены все страницы импорта.
+
+Журнал отчётов и заметок хранится в `%LOCALAPPDATA%\censor-studio\reviews`, отдельно от изображений. При строгом запрете записи используйте только `status` и `inspect_artifacts` с `detectors:[]`. [Примеры запросов и правила повторной проверки](docs/artifact-qa.md#resumable-folder-review).
 
 ### Медиа
 
@@ -303,7 +313,7 @@ censor mcp --http --host 127.0.0.1 --port 17321
 
 `get_regions` возвращает короткие ID (`R01`, `R02` и т. д.) для одной страницы в текущем сеансе. После переподключения запросите их снова. `refine_region` предлагает полигоны без записи. `update_regions_batch` проверяет до 128 правок одной страницы перед сохранением. Для полигона не указывайте bbox. `render_comparison` создаёт сравнительный PNG с необязательной вырезкой 1:1.
 
-**37 MCP-инструментов**: `refine_region`, `update_regions_batch`, `render_comparison`, `inspect_artifacts`, `render_artifact_overlay`, `list_results`, `snapshot_result`, `compare_results`, `restore_result`, `status`, `get_config`, `set_config`, `reset_config`, `add_media` (paths: файлы/папки), `list_media`, `get_media`, `remove_media`, `clear_media`, `detect_media`, `detect_all`, `get_regions`, `add_region`, `update_region` (bbox/kind/label/enabled/prompt/negative_prompt/steps/true_cfg_scale/denoise/seed/output_resolution/window_context/merge_windows/model/extra), `remove_region`, `preview_plan`, `inpaint_media`, `inpaint_all`, `detect_and_inpaint`, `list_jobs`, `get_job`, `cancel_job`, `list_events`, `list_hooks`, `list_hook_results`, `render_overlay` (media_id, region_id — подсветка выбранного региона), `set_export_dir` (dir, export_existing — задать папку экспорта и при необходимости сразу экспортировать готовые результаты), `export_outputs` (dir — скопировать готовые inpaint-результаты в папку).
+**41 MCP-инструмент**: `audit_results`, `record_review`, `render_review_sheet`, `rank_results`, `refine_region`, `update_regions_batch`, `render_comparison`, `inspect_artifacts`, `render_artifact_overlay`, `list_results`, `snapshot_result`, `compare_results`, `restore_result`, `status`, `get_config`, `set_config`, `reset_config`, `add_media` (paths: файлы/папки), `list_media`, `get_media`, `remove_media`, `clear_media`, `detect_media`, `detect_all`, `get_regions`, `add_region`, `update_region` (bbox/kind/label/enabled/prompt/negative_prompt/steps/true_cfg_scale/denoise/seed/output_resolution/window_context/merge_windows/model/extra), `remove_region`, `preview_plan`, `inpaint_media`, `inpaint_all`, `detect_and_inpaint`, `list_jobs`, `get_job`, `cancel_job`, `list_events`, `list_hooks`, `list_hook_results`, `render_overlay` (media_id, region_id — подсветка выбранного региона), `set_export_dir` (dir, export_existing — задать папку экспорта и при необходимости сразу экспортировать готовые результаты), `export_outputs` (dir — скопировать готовые inpaint-результаты в папку).
 
 **MCP-ресурсы**: `censor://config`, `censor://status`, `censor://media`, `censor://jobs`, `censor://events`, `censor://hooks`, `censor://regions/{media_id}`.
 
@@ -363,5 +373,5 @@ censor mcp --http --host 127.0.0.1 --port 17321
 - `python -B scripts/eval_artifacts.py --detectors math --holdout --out holdout.json` — сравнение пар с внесёнными дефектами. [Результаты и ограничения выборки](docs/artifact-qa.md#comparison).
 - Синтетический детект: `testdata/page.png` (мозаика + чёрная полоса, `--no-model`) → мозаика `bbox x=133 y=205 260×252 conf=0.8986`.
 - Реальный нативный прогон Qwen-Image 2.1 Uncensored: `censor inpaint testdata/page.png --backend native --output-dir testdata/out --suffix _dec --json` → `windows=1`, `backend=native`, `duration_ms≈22959`, результат `testdata/out/page_dec.png`; `stable-diffusion.dll` и все 5 ассетов разрешились из кэша Koharu автоматически.
-- Проверены MCP stdio (initialize → tools/list (37 инструментов) → add_media → detect_media → get_regions → render_overlay с region_id → inpaint_media → set_export_dir → export_outputs → list_events с `outputs.exported`), хуки событий (CLI и MCP), загрузка модели Torch с предзагрузкой CUDA DLL, сборка GPUI-приложения и его запуск.
+- Проверены MCP stdio (initialize → tools/list (41 инструмент) → add_media → detect_media → get_regions → render_overlay с region_id → inpaint_media → set_export_dir → export_outputs → list_events с `outputs.exported`), хуки событий (CLI и MCP), загрузка модели Torch с предзагрузкой CUDA DLL, сборка GPUI-приложения и его запуск.
 - CLI: `censor export` копирует готовые результаты (`copied_count`), `censor overlay --region-id/--out` пишет PNG с подсветкой (`--region-id` принимает id или 0-based индекс); ошибка на неизвестный `region_id`/индекс возвращается явно.

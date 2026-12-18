@@ -7,7 +7,9 @@ pub mod locale;
 
 pub mod align;
 pub mod artifact_detector;
+mod audit;
 pub mod comparison;
+mod sheets;
 pub mod refine;
 mod region_edits;
 pub mod engine;

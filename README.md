@@ -26,14 +26,15 @@ The [Pi skill](skills/censor-studio/SKILL.md) checks **existing results without 
 ```mermaid
 flowchart TD
     Source["Import one source image"] --> Exists{"Result exists?"}
-    Exists -->|Yes| QA["Inspect saved result and mask"]
+    Exists -->|Yes| QA{"Approved version and same QA profile?"}
     Exists -->|No| Detect["Reuse annotations or detect bars and mosaics"]
     Detect --> Mask["Review overlay and refine shapes"]
     Mask --> Plan{"Approved edits and a planned window?"}
     Plan -->|No| Skip["Skip generation and report why"]
     Plan -->|Yes| Generate["Inpaint from source and save result"]
     Generate --> QA
-    QA --> Visual["Check findings and compare at 1:1"]
+    QA -->|Yes| Report
+    QA -->|No| Visual["Inspect findings, compare at 1:1 and record verdict"]
     Visual --> Repair{"Confirmed defect and repair requested?"}
     Repair -->|No| Report["Report verdict without rewriting"]
     Repair -->|Yes| Backup["Verify backup before editing"]
@@ -89,7 +90,7 @@ Merge this server into **`%USERPROFILE%\.pi\agent\mcp-adapter.json`**. Preserve 
 }
 ```
 
-Restart Pi. `/mcp-adapter reconnect censor-studio` should report **37 tools and 7 resources**. `/mcp-adapter tools` lists the actual tool names. For skill-only changes, `/reload` is enough. If you change application settings in the GUI, reconnect the stdio server to reload them. The server keeps its own media library in memory until disconnected. It does not share IDs with a running HTTP server.
+Restart Pi. `/mcp-adapter reconnect censor-studio` should report **41 tools and 7 resources**. `/mcp-adapter tools` lists the actual tool names. For skill-only changes, `/reload` is enough. If you change application settings in the GUI, reconnect the stdio server to reload them. The server keeps its own media library in memory until disconnected. It does not share IDs with a running HTTP server.
 
 ## Worked example: `1.png`
 
@@ -146,7 +147,9 @@ Click **Check** for a separate 2×2 comparison: original and effective mask abov
 - **Before deciding:** use `render_comparison` with a `bbox` for a 1:1 crop. A zero score does not rule out warped contours. Report **passed**, **defective** or **unverified** after visual review.
 - **Before repairing:** confirm `version_id` in `list_results`, or use `snapshot_result` before changing legacy annotations. Keep `.censor-versions` private. Use `compare_results` to compare versions and `restore_result` to restore the output **with** its annotations, never the image alone.
 
-See [QA setup, example requests and benchmarks](docs/artifact-qa.md).
+**Resume a folder review:** `audit_results` checks up to 64 explicit media IDs and reuses saved checks for unchanged versions. Use `mode:"status"` to resume without running models. `render_review_sheet` puts source and result side by side. Save the visual decision with `record_review`. `rank_results` orders 2–8 generated versions without selecting or replacing one. `ready_to_report` can include exceptions; only `all_passed` means every supplied result has a passing verdict.
+
+The local ledger in `%LOCALAPPDATA%\censor-studio\reviews` contains detector reports and notes, not images. For strictly read-only work use `mode:"status"` or `inspect_artifacts` with `detectors:[]`, not a new audit. See [QA setup, examples and benchmarks](docs/artifact-qa.md#resumable-folder-review).
 
 ## CLI and MCP reference
 
@@ -165,7 +168,7 @@ See [QA setup, example requests and benchmarks](docs/artifact-qa.md).
 
 `mcp` starts stdio and waits for JSON-RPC requests. The alternative HTTP endpoint is `http://127.0.0.1:17321/mcp`; the GUI can start it under **MCP / Hooks**. Keep it on loopback. `server.token` enables bearer authentication. Tools have local file access and can change settings. Do not expose an unauthenticated server to the network.
 
-Start with `status`, then `add_media` with `paths`. For existing outputs go straight to `inspect_artifacts`. For fresh inputs, detect in scoped batches and generate one approved image at a time. `add_media` accepts optional `limit` and `offset` for **response** paging, not scan limits. Follow `next_offset` until null. Use explicit `media_ids` for scoped batches: omitting the list targets the loaded library; an empty or malformed list is rejected. Hooks can run commands on events such as `detection.finished` and `inpaint.finished`.
+Start with `status`, then `add_media` with `paths`. For existing outputs use `audit_results` or `inspect_artifacts`. For fresh inputs, detect in scoped batches and generate one approved image at a time. `add_media` accepts optional `limit` and `offset` for **response** paging, not scan limits. Follow `next_offset` until null. Use explicit `media_ids` for scoped batches: omitting the list targets the loaded library; an empty or malformed list is rejected. Hooks can run commands on events such as `detection.finished` and `inpaint.finished`.
 
 ## Build and verify
 

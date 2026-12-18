@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use crate::{Engine, artifact_detector, media};
 
 const MODELS: [&str; 4] = ["pal", "vst", "hadm-l", "hadm-g"];
+const MODEL_FILES: [&str; 4] = ["pal.pt", "vst.pt", "HADM-L.pth", "HADM-G.pth"];
 
 // Serialize model workers with native generation, including overlapping HTTP calls.
 pub(crate) static MODEL_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -29,7 +30,7 @@ fn models_dir() -> Option<PathBuf> {
 fn installed(dir: Option<&Path>) -> Vec<String> {
     MODELS
         .iter()
-        .zip(["pal.pt", "vst.pt", "HADM-L.pth", "HADM-G.pth"])
+        .zip(MODEL_FILES)
         .filter(|(_, file)| dir.is_some_and(|p| p.is_absolute() && p.join(file).is_file()))
         .map(|(name, _)| name.to_string())
         .collect()
@@ -68,6 +69,80 @@ fn automatic(
         _ => None,
     };
     (selected, reason)
+}
+
+/// Hash weights once per file stamp per server, not once per page (HADM: ~11 GiB).
+fn model_digest(path: &Path) -> Result<Option<String>> {
+    use sha2::{Digest, Sha256};
+    use std::{
+        collections::HashMap,
+        fs::File,
+        sync::{LazyLock, Mutex},
+        time::SystemTime,
+    };
+    type Stamp = (u64, SystemTime, Option<SystemTime>);
+    type Cache = HashMap<PathBuf, (Stamp, String)>;
+    static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
+    let stamp = |m: std::fs::Metadata| -> Result<Stamp> {
+        ensure!(m.is_file(), "not a regular model file");
+        Ok((m.len(), m.modified()?, m.created().ok()))
+    };
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let before = stamp(path.metadata()?)?;
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((old, digest)) = cache.get(path)
+        && old == &before
+    {
+        return Ok(Some(digest.clone()));
+    }
+    let mut digest = Sha256::new();
+    std::io::copy(&mut File::open(path)?, &mut digest)?;
+    ensure!(
+        before == stamp(path.metadata()?)?,
+        "model changed during hashing"
+    );
+    let hash = format!("{:x}", digest.finalize());
+    cache.insert(path.to_owned(), (before, hash.clone()));
+    Ok(Some(hash))
+}
+
+pub(crate) fn audit_selection(detectors: &[String]) -> (Vec<String>, Option<&'static str>) {
+    if matches!(detectors, [name] if name == "auto") {
+        automatic(auto_enabled(), 1, installed(models_dir().as_deref()))
+    } else {
+        (detectors.to_vec(), None)
+    }
+}
+
+/// Stable key for nonempty-mask audits. A model install, removal or replacement
+/// must not silently reuse a math-only verdict or a different model's scores.
+pub(crate) fn audit_profile(detectors: &[String]) -> Result<String> {
+    let dir = models_dir();
+    let auto = matches!(detectors, [name] if name == "auto");
+    let (selected, note) = audit_selection(detectors);
+    let mut files = vec![];
+    for name in &selected {
+        let index = MODELS
+            .iter()
+            .position(|m| m == name)
+            .context("unknown detector")?;
+        let path = dir.as_ref().map(|d| d.join(MODEL_FILES[index]));
+        let digest = path.as_deref().map(model_digest).transpose()?.flatten();
+        files.push((name, path, digest));
+    }
+    let worker = (!selected.is_empty()).then(|| {
+        (
+            std::env::var("CENSOR_QA_DEVICE").ok(),
+            std::env::var("CENSOR_QA_PYTHON").ok(),
+            crate::versions::hash(include_bytes!("../../../scripts/artifact_models.py")),
+            crate::versions::hash(include_bytes!("../../../scripts/hadm.py")),
+        )
+    });
+    // Increment the policy revision when changing QA between releases.
+    let key = (1, env!("CARGO_PKG_VERSION"), auto, note, files, worker);
+    Ok(crate::versions::hash(&serde_json::to_vec(&key)?))
 }
 
 // Ship the adapter with the binary, not a script resolved relative to an input folder.
@@ -266,10 +341,8 @@ impl Engine {
             None => crate::versions::matched_version(&entry, &output)?,
         };
         let (result, mask) = if let Some(version) = matched.as_deref() {
-            let result = crate::versions::result_path(&entry, &output, version)?;
-            let mask =
-                crate::state::load_mask(&crate::versions::mask_path(&entry, &output, version)?)?;
-            (result, mask)
+            let (result, mask) = crate::versions::inspection_paths(&entry, &output, version)?;
+            (result, crate::state::load_mask(&mask)?)
         } else {
             (output, self.effective_mask(id)?)
         };

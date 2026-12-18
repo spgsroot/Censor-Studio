@@ -212,7 +212,7 @@ async fn handle_request(engine: &Engine, request: &Value) -> Option<Value> {
                         "logging": {}
                     },
                     "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
-                    "instructions": "Detect censorship in manga/anime images and folders, inspect and edit per-region prompts/settings, preview inpainting windows, and run Qwen-Image 2.1 (native / ComfyUI / command / fill) inpainting. Use only IDs returned by add_media for this task; skip existing output_path on repeat folder runs. Events trigger configured hooks."
+                    "instructions": "Detect censorship in manga/anime images and folders, inspect and edit per-region prompts/settings, preview inpainting windows, and run Qwen-Image 2.1 (native / ComfyUI / command / fill) inpainting. Use only IDs returned by add_media for this task; skip generation for existing output_path. Use audit_results with explicit IDs for QA; status reads the review ledger without running detectors. Never approve from scores alone. Events trigger configured hooks."
                 }),
             )
         }
@@ -381,6 +381,8 @@ fn tool_definitions() -> Vec<Value> {
     let mut single = add.clone();
     single["properties"]["media_id"] = json!({"type":"string"});
     single["required"] = json!(["media_id"]);
+    let detectors = inspection_schema()["properties"]["detectors"].clone();
+    let scoped_ids = |max: usize| json!({"type":"array","minItems":1,"maxItems":max,"uniqueItems":true,"items":{"type":"string"}});
     let mut comparison = inspection_schema();
     comparison["properties"]["bbox"] = bbox_schema();
     vec![
@@ -467,6 +469,15 @@ fn tool_definitions() -> Vec<Value> {
                 schema(json!({"region_id":{"type":"string"},"patch":patch}), &["region_id","patch"]),
                 schema(json!({"add":add}), &["add"])
             ]}}}), &["media_id","edits"])),
+        tool("audit_results", "Explicit IDs only. run (default): inspect verified live results once and persist QA locally. status: read only; refresh: recheck and clear prior verdict. details:true returns cached findings. ready_to_report is NOT all_passed. No generation.",
+            schema(json!({"media_ids":scoped_ids(64),"mode":{"type":"string","enum":["run","status","refresh"]},"details":{"type":"boolean"},"detectors":detectors}), &["media_ids"])),
+        tool("record_review", "Persist a visual decision for one unchanged live result. Use review_id and the same detector selection as audit_results. Never pass on scores alone. Include concrete evidence in note.",
+            schema(json!({"media_id":{"type":"string"},"review_id":{"type":"string"},"detectors":detectors,"verdict":{"type":"string","enum":["passed","defective","unverified"]},"visual_checked":{"type":"boolean"},"note":{"type":"string","minLength":1,"maxLength":1000}}),
+                &["media_id","review_id","verdict","visual_checked","note"])),
+        tool("rank_results", "Advisory order of 2-8 generated versions for one image; excludes incomplete checks. Different masks may not be comparable. Never restores or approves.",
+            schema(json!({"media_id":{"type":"string"},"version_ids":{"type":"array","minItems":2,"maxItems":8,"uniqueItems":true,"items":{"type":"string"}},"detectors":detectors}), &["media_id","version_ids"])),
+        tool("render_review_sheet", "Create temporary PNGs for 1-16 verified live results. Rows show source left / saved result right; inspect scale and use render_comparison for 1:1 detail. No model calls.",
+            schema(json!({"media_ids":scoped_ids(16)}), &["media_ids"])),
         tool("render_comparison", "Inspect and write a new temporary 2x2 PNG: source, effective mask / result, findings. Optional bbox for 1:1 crop. See comparison.output.", comparison),
         tool(
             "remove_region",
@@ -758,6 +769,29 @@ async fn call_tool(engine: &Engine, name: &str, args: Value) -> Result<Value> {
             let region_id = engine.resolve_region(&media_id,&region_id)?;
             engine.remove_region(&media_id, &region_id)?;
             Ok(json!({"media_id": media_id, "removed": region_id}))
+        }
+        "render_review_sheet" => {
+            let ids = optional_strings(&args,"media_ids")?.context("missing media_ids")?;
+            let engine = engine.clone();
+            tokio::task::spawn_blocking(move || crate::sheets::render(&engine, &ids)).await?
+        }
+        "audit_results" | "record_review" | "rank_results" => {
+            let detectors = serde_json::from_value(args.get("detectors").cloned().unwrap_or(json!(["auto"])))?;
+            let ledger = tokio::task::spawn_blocking(move || crate::audit::Ledger::open(detectors)).await??;
+            if name == "audit_results" {
+                let ids = optional_strings(&args,"media_ids")?.context("missing media_ids")?;
+                let mode = args.get("mode").map(|v|v.as_str().context("invalid mode")).transpose()?.unwrap_or("run");
+                let details = args.get("details").map(|v|v.as_bool().context("invalid details")).transpose()?.unwrap_or(false);
+                ledger.audit(engine, &ids, mode, details).await
+            } else {
+                let id = required_str(&args,"media_id")?;
+                if name == "record_review" {
+                    ledger.record(engine,&id,&required_str(&args,"review_id")?,&args)
+                } else {
+                    let ids = optional_strings(&args,"version_ids")?.context("missing version_ids")?;
+                    ledger.rank(engine,&id,&ids).await
+                }
+            }
         }
         "list_results" => engine.list_results(&required_str(&args, "media_id")?),
         "snapshot_result" => Ok(json!({"version_id":engine.snapshot_result(&required_str(&args, "media_id")?)?})),
@@ -1084,7 +1118,7 @@ mod tests {
         for expected in ["set_export_dir", "export_outputs", "render_overlay"] {
             assert!(names.contains(&expected), "missing MCP tool {expected}");
         }
-        assert_eq!(names.len(), 37);
+        assert_eq!(names.len(), 41);
         let render = tools
             .iter()
             .find(|tool| tool["name"] == "render_overlay")
