@@ -114,7 +114,8 @@ impl CensorApp {
         let media_list = engine.list_media();
         let config = engine.config();
         let setup = setup::Setup::new(&config);
-        let onboarding = setup.needs_setup(&config);
+        // Unix packages ship without a native runtime. Start on Media instead of a blocked setup screen.
+        let onboarding = (cfg!(windows) || setup.runtime_found) && setup.needs_setup(&config);
         let mut app = Self {
             engine,
             setup,

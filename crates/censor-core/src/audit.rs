@@ -321,6 +321,9 @@ impl Ledger {
         details: bool,
     ) -> Result<Value> {
         validate_ids(ids, 1, 64)?;
+        let report = mode == "report";
+        let mode = if report { "status" } else { mode };
+        let details = details && !report;
         ensure!(
             matches!(mode, "status" | "run" | "refresh"),
             "unknown audit mode"
@@ -353,6 +356,34 @@ impl Ledger {
                 if let Err(e) = current() {
                     *row = json!({"status":"error","error":format!("{e:#}")});
                 }
+            }
+            if report {
+                // Keep evidence and exceptions, not full QA payloads or write tokens.
+                let entry = engine.get_media(id).ok();
+                let path = entry.as_ref().and_then(|m| destination(engine, m).ok());
+                let fields = [
+                    "status",
+                    "version_id",
+                    "cached",
+                    "review",
+                    "error",
+                    "reason",
+                    "outside_different_pixels",
+                    "outside_changed_pixels",
+                    "math_score",
+                    "kinds",
+                    "selection",
+                    "model_error",
+                    "warning",
+                    "models",
+                ];
+                let mut summary = json!({"source":entry.map(|m| m.path),"output_path":path});
+                for field in fields {
+                    if !row[field].is_null() {
+                        summary[field] = row[field].take();
+                    }
+                }
+                *row = summary;
             }
             row["media_id"] = json!(id);
             let state = row["status"].as_str().context("missing audit status")?;

@@ -1,12 +1,36 @@
-# Windows x64 releases
+# Desktop releases
 
-[Windows release workflow](https://github.com/spgsroot/Censor-Studio/actions/workflows/release.yml) · [Downloads](https://github.com/spgsroot/Censor-Studio/releases)
+[Desktop release workflow](https://github.com/spgsroot/Censor-Studio/actions/workflows/release.yml) · [Downloads](https://github.com/spgsroot/Censor-Studio/releases)
 
 ## Build without publishing
 
-In **Actions → Windows release → Run workflow**, select a branch. This runs the tests, builds the GUI and CLI, exercises CPU mosaic detection and packages the Windows runtime. Download the `windows-x64` artifact within seven days. Manual runs never publish, even if a tag is selected.
+In **Actions → Desktop release → Run workflow**, select a branch. Three native builders test the locked workspace, build both binaries and run CPU mosaic detection. Download the artifacts within seven days. Manual runs never publish, even if a tag is selected. Only the tag publisher has `contents: write`.
 
-The `windows-2025` builder uses the checked-in `Cargo.lock`, Rust nightly `2026-10-06`, LLVM, 64-bit Python 3.11+ and Visual Studio's x64 redistributables. No GPU, account tokens, personal Koharu installation or model files are needed for the build. The separate publish job alone has `contents: write`.
+| Artifact | Runner | Archive | Additional checks |
+|---|---|---|---|
+| `windows-x64` | `windows-2025` | `Censor-Studio-win64.zip` | Extract ZIP, load bundled DLLs |
+| `linux-x64` | `ubuntu-24.04` | `Censor-Studio-linux-x64.tar.gz` | Open an X11 window under Xvfb; run extracted CLI |
+| `macos-arm64` | `macos-15` | `Censor-Studio-macos-arm64.tar.gz` | Verify arm64 and linker signatures, list dependencies, run extracted CLI |
+
+All use Rust nightly `2026-10-06`, libclang, Python 3.12 and `Cargo.lock`. CI sets `CARGO_PROFILE_RELEASE_LTO=off` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16` to bound linker memory. No GPU, credentials or model files are required. The Windows builder also uses Visual Studio's x64 redistributables.
+
+### Linux and macOS
+
+On Ubuntu install the packages from **Install Linux GUI and test dependencies** in `.github/workflows/release.yml`. GPUI uses X11 and Wayland. On an Apple Silicon Mac use full Xcode, set `LIBCLANG_PATH="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"` and `MACOSX_DEPLOYMENT_TARGET=13.0` in the environment. Metal shaders compile at runtime. Use a native shell on the target architecture:
+
+```bash
+export RUSTUP_TOOLCHAIN=nightly-2026-10-06
+rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+cargo test --workspace --locked
+cargo -Ztrim-paths --config 'profile.release.trim-paths="all"' build --release --locked -p censor-app -p censor-cli
+python3 -B scripts/eval_mosaic.py --binary target/release/censor
+python3 -B scripts/package_unix.py
+(cd target/portable && shasum -a 256 -c Censor-Studio-*.tar.gz.sha256)
+```
+
+The Unix archives contain `censor`, `censor-studio`, documentation, examples, the Pi skill and notices. No inference libraries, weights, notarization or installer are included. In a desktop session, verify window creation, file dialogs and detection separately. An X11 smoke test does not exercise Wayland; inspecting Mach-O files does not test the macOS UI.
+
+### Windows
 
 To reproduce locally from a clean checkout in PowerShell:
 
@@ -29,11 +53,11 @@ The packager fetches the Koharu diffusion CUDA archive and NVIDIA cuBLAS Windows
 2. Test the build manually if needed. From the release commit push a **new** stable tag matching the workspace version, for example:
 
    ```powershell
-   git tag -a v0.2.0 -m 'Censor Studio v0.2.0'
-   git push origin v0.2.0
+   git tag -a v0.3.0 -m 'Censor Studio v0.3.0'
+   git push origin v0.3.0
    ```
 
-3. The tag job runs the same build. The publisher checks the SHA-256 file and creates a release with GitHub-generated notes, `Censor-Studio-win64.zip` and `Censor-Studio-win64.zip.sha256`. It does not replace an existing release. If a job fails, inspect the logs and rerun the failed job for the same tag. Do not move a released tag.
+3. The tag job runs the same matrix. The publisher waits for all three jobs, verifies each SHA-256, then creates a release with all three archives and their adjacent `.sha256` files. It does not replace an existing release. If a job fails, inspect the logs and rerun the failed job for the same tag. Do not move a released tag.
 4. Check the release page and verify the downloaded ZIP against the adjacent checksum. In the directory containing both downloads:
 
    ```powershell

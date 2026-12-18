@@ -1,12 +1,20 @@
 # Censor Studio
 
-**English** · [Русский](README.ru.md) · [Download for Windows x64](https://github.com/spgsroot/Censor-Studio/releases/latest/download/Censor-Studio-win64.zip) · [Release notes and SHA-256](https://github.com/spgsroot/Censor-Studio/releases/latest)
+**English** · [Русский](README.ru.md) · [Windows x64](https://github.com/spgsroot/Censor-Studio/releases/latest/download/Censor-Studio-win64.zip) · [Linux x64](https://github.com/spgsroot/Censor-Studio/releases/latest/download/Censor-Studio-linux-x64.tar.gz) · [macOS arm64](https://github.com/spgsroot/Censor-Studio/releases/latest/download/Censor-Studio-macos-arm64.tar.gz) · [Release notes and SHA-256](https://github.com/spgsroot/Censor-Studio/releases/latest)
 
-Find black bars, white strokes and pixelated areas in images, review the mask, then fill the selected areas with a local model. Use the Windows desktop app, the `censor` CLI, or give Pi a folder. Inpainting generates a plausible replacement; it cannot recover the original hidden pixels.
+Find black bars, white strokes and pixelated areas in images, review the mask, then fill the selected areas with a local model. Use the desktop app, the `censor` CLI, or give Pi a folder. Inpainting generates a plausible replacement; it cannot recover the original hidden pixels.
 
 | [Input · 1.png](docs/images/1.png) | [Detection overlay](docs/images/overlay.png) | [Native Qwen result](docs/images/result.png) |
 |:---:|:---:|:---:|
 | ![Yellow banana covered with black strips](docs/images/1.png) | ![Detected bars highlighted in red](docs/images/overlay.png) | ![Generated banana peel on white](docs/images/result.png) |
+
+## Quick start · Linux x64 and macOS arm64
+
+Download the matching `.tar.gz` above, check its SHA-256, extract it and open a terminal in `Censor-Studio`. Run `./censor-studio` for the GUI, `./censor status --json` for the CLI or `./censor mcp` for stdio. For detection, go to **Media → Files → Detect**. In the Windows examples below replace `censor.exe` with `./censor`.
+
+- **Linux**: built on Ubuntu 24.04, with X11 and Wayland. The GUI needs a desktop session, XKB, fontconfig, a Vulkan or OpenGL driver and a desktop portal for file dialogs.
+- **Mac**: Apple Silicon only. These are command-line executables, not a notarized `.app`. macOS may require approval in Privacy & Security. Only approve a verified download.
+- Both archives include heuristic detection, mask editing, mathematical QA and MCP, **not** CUDA, Torch, native diffusion or model weights. Choose `comfyui` or `command` in Settings for a separately configured backend, or `fill` for a non-generative preview. The Windows download wizard alone cannot enable native inference on Unix.
 
 ## Quick start · Windows x64
 
@@ -90,7 +98,7 @@ Merge this server into **`%USERPROFILE%\.pi\agent\mcp-adapter.json`**. Preserve 
 }
 ```
 
-Restart Pi. `/mcp-adapter reconnect censor-studio` should report **41 tools and 7 resources**. `/mcp-adapter tools` lists the actual tool names. For skill-only changes, `/reload` is enough. If you change application settings in the GUI, reconnect the stdio server to reload them. The server keeps its own media library in memory until disconnected. It does not share IDs with a running HTTP server.
+Restart Pi. `/mcp-adapter reconnect censor-studio` should report **43 tools and 7 resources**. `/mcp-adapter tools` lists the actual tool names. For skill-only changes, `/reload` is enough. If you change application settings in the GUI, reconnect the stdio server to reload them. The server keeps its own media library in memory until disconnected. It does not share IDs with a running HTTP server.
 
 ## Worked example: `1.png`
 
@@ -147,7 +155,9 @@ Click **Check** for a separate 2×2 comparison: original and effective mask abov
 - **Before deciding:** use `render_comparison` with a `bbox` for a 1:1 crop. A zero score does not rule out warped contours. Report **passed**, **defective** or **unverified** after visual review.
 - **Before repairing:** confirm `version_id` in `list_results`, or use `snapshot_result` before changing legacy annotations. Keep `.censor-versions` private. Use `compare_results` to compare versions and `restore_result` to restore the output **with** its annotations, never the image alone.
 
-**Resume a folder review:** `audit_results` checks up to 64 explicit media IDs and reuses saved checks for unchanged versions. Use `mode:"status"` to resume without running models. `render_review_sheet` puts source and result side by side. Save the visual decision with `record_review`. `rank_results` orders 2–8 generated versions without selecting or replacing one. `ready_to_report` can include exceptions; only `all_passed` means every supplied result has a passing verdict.
+**Local repairs without generation:** `sharpen_result` and `import_result_candidate` create inactive versions from verified PNG/WebP history. Even a one-level difference in a single channel outside the original mask is rejected. Compare candidates before any explicit restore. See [examples and limitations](docs/artifact-qa.md#verified-candidates). Check `status.capabilities` on the actual MCP connection; `audit_results` with `mode:"report"` returns a compact read-only summary when `review_report` is available.
+
+**Resume a folder review:** `audit_results` checks up to 64 explicit media IDs and reuses saved checks for unchanged versions. Use `mode:"status"` to resume without running models. `render_review_sheet` puts source and result side by side. Save the visual decision with `record_review`. `rank_results` orders 2–8 verified versions without selecting or replacing one. `ready_to_report` can include exceptions; only `all_passed` means every supplied result has a passing verdict.
 
 The local ledger in `%LOCALAPPDATA%\censor-studio\reviews` contains detector reports and notes, not images. For strictly read-only work use `mode:"status"` or `inspect_artifacts` with `detectors:[]`, not a new audit. See [QA setup, examples and benchmarks](docs/artifact-qa.md#resumable-folder-review).
 
@@ -185,7 +195,7 @@ python scripts/eval_detect.py --dataset-dir D:\Datasets\Tokai --model
 python scripts/package_windows.py
 ```
 
-[GitHub Actions](https://github.com/spgsroot/Censor-Studio/actions/workflows/release.yml) builds and tests the Windows ZIP on demand. Pushing a matching `vX.Y.Z` tag also publishes the ZIP and SHA-256. See the [release guide](https://github.com/spgsroot/Censor-Studio/blob/main/docs/releasing.md).
+[GitHub Actions](https://github.com/spgsroot/Censor-Studio/actions/workflows/release.yml) builds and tests all three packages on demand. Pushing a matching `vX.Y.Z` tag publishes them with separate SHA-256 files after all jobs pass. See the [release guide](https://github.com/spgsroot/Censor-Studio/blob/main/docs/releasing.md).
 
 The Tokai images are external; the manifest is `docs/workflows/tokai_gt.json`. The packaging script needs trusted VC redistributables, the diffusion runtime and CUDA libraries (`--crt`, `--diffusion`, `--cuda`). It builds `target/portable/Censor-Studio-win64.zip` and checks extraction and DLL loading. The ZIP is a runtime distribution, not the source tree. Review redistribution terms before distributing third-party files.
 

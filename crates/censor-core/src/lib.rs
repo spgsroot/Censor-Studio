@@ -12,6 +12,7 @@ pub mod comparison;
 mod sheets;
 pub mod refine;
 mod region_edits;
+mod retouch;
 pub mod engine;
 pub mod eromanga_seg;
 pub mod hooks;

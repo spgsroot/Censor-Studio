@@ -11,16 +11,23 @@ fn exe_dir() -> Option<PathBuf> {
 }
 
 fn dir_has_torch_library(dir: &Path) -> bool {
-    dir.join("koharu-torch.dll").is_file()
-        || dir.join("libkoharu-torch.so").is_file()
-        || dir.join("libkoharu-torch.dylib").is_file()
+    dir.join(std::env::consts::DLL_PREFIX.to_owned() + "koharu-torch" + std::env::consts::DLL_SUFFIX)
+        .is_file()
 }
 
-/// Finds the koharu-torch native runtime directory. Order:
+// The generated Unix loader checks the executable directory directly.
+// PATH is not a shared-library search path and must not be mutated on Unix.
+#[cfg(unix)]
+pub fn find_torch_runtime_dir() -> Option<PathBuf> {
+    exe_dir().filter(|dir| dir_has_torch_library(dir))
+}
+
+/// Finds the koharu-torch native runtime directory on Windows. Order:
 /// 1. `CENSOR_TORCH_DIR`
 /// 2. directory next to the executable (and `./torch`)
 /// 3. any `%LOCALAPPDATA%/koharu/packages/torch/<version>/{cuda,cpu}`
 /// 4. `%LOCALAPPDATA%/censor-studio/torch`
+#[cfg(windows)]
 pub fn find_torch_runtime_dir() -> Option<PathBuf> {
     if let Ok(value) = std::env::var("CENSOR_TORCH_DIR") {
         let path = PathBuf::from(value);
@@ -78,11 +85,18 @@ pub fn find_torch_runtime_dir() -> Option<PathBuf> {
     None
 }
 
+#[cfg(unix)]
+pub fn prepare_torch_runtime() -> Option<PathBuf> {
+    find_torch_runtime_dir()
+}
+
+#[cfg(windows)]
 static TORCH_RUNTIME: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 /// Makes the koharu-torch native libraries loadable by prepending the runtime
 /// directory (and the executable directory) to `PATH`. Must be called before
 /// the first `koharu_torch` symbol is used. Safe to call repeatedly.
+#[cfg(windows)]
 pub fn prepare_torch_runtime() -> Option<PathBuf> {
     TORCH_RUNTIME
         .get_or_init(|| {
@@ -216,8 +230,16 @@ fn preload_windows_dlls(runtime: &Path) -> bool {
     }
 }
 
+#[cfg(unix)]
+pub fn find_diffusion_dll() -> Option<PathBuf> {
+    let name = std::env::consts::DLL_PREFIX.to_owned() + "stable-diffusion" + std::env::consts::DLL_SUFFIX;
+    let library = exe_dir()?.join(name);
+    library.is_file().then_some(library)
+}
+
 /// Prefer the explicit override, then the portable runtime, then installed caches.
 /// Never search the working directory or arbitrary subdirectories of the EXE.
+#[cfg(windows)]
 pub fn find_diffusion_dll() -> Option<PathBuf> {
     if let Ok(value) = std::env::var("CENSOR_DIFFUSION_DLL") {
         let path = PathBuf::from(value);
@@ -252,6 +274,7 @@ pub fn find_diffusion_dll() -> Option<PathBuf> {
     None
 }
 
+#[cfg(windows)]
 fn find_named_file_recursive(
     dir: &Path,
     name: &str,
@@ -291,10 +314,15 @@ pub fn prepare_diffusion_runtime() -> anyhow::Result<PathBuf> {
     if let Some(dll) = DIFFUSION_READY.get() {
         return Ok(dll.clone());
     }
-    let dll = find_diffusion_dll().ok_or_else(|| anyhow::anyhow!(
-        tr!("Missing stable-diffusion.dll. Extract the entire portable package including runtime.",
-            "Не найден stable-diffusion.dll. Распакуйте portable-сборку целиком, включая папку runtime.")
-    ))?;
+    let dll = find_diffusion_dll().ok_or_else(|| {
+        #[cfg(windows)]
+        let msg = tr!("Missing stable-diffusion.dll. Extract the entire portable package including runtime.",
+            "Не найден stable-diffusion.dll. Распакуйте portable-сборку целиком, включая папку runtime.");
+        #[cfg(unix)]
+        let msg = tr!("Native diffusion runtime not bundled. Configure the ComfyUI or command backend, or use fill for a preview.",
+            "Нативная библиотека не входит в сборку. Настройте ComfyUI или command, либо выберите fill для предпросмотра.");
+        anyhow::anyhow!(msg)
+    })?;
     #[cfg(windows)]
     preload_diffusion_dll(&dll).map_err(anyhow::Error::msg)?;
     // Do not cache failures: extracting a missing dependency and retrying must work.

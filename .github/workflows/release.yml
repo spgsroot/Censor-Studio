@@ -1,4 +1,4 @@
-name: Windows release
+name: Desktop release
 
 on:
   push:
@@ -9,47 +9,120 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-release-${{ github.ref }}
+  group: desktop-release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   build:
-    runs-on: windows-2025
+    name: Build ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            runner: windows-2025
+            archive: Censor-Studio-win64.zip
+            cli: censor.exe
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            archive: Censor-Studio-linux-x64.tar.gz
+            cli: censor
+          - platform: macos-arm64
+            runner: macos-15
+            archive: Censor-Studio-macos-arm64.tar.gz
+            cli: censor
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     env:
       RUSTUP_TOOLCHAIN: nightly-2026-10-06
-      LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_PROFILE_TEST_OPT_LEVEL: '0'
       CARGO_INCREMENTAL: '0'
+      # Keep GPUI builds within the memory budget of hosted runners.
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Check release tag and build tools
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Check release tag and install Rust
+        shell: bash
         run: |
-          $version = python -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])"
-          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a stable X.Y.Z workspace version' }
-          if ($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF_NAME -cne "v$version") {
-            throw "Tag does not match Cargo.toml: expected v$version"
-          }
-          if (!(Test-Path "$env:LIBCLANG_PATH\libclang.dll")) { throw 'Missing LLVM libclang' }
-          "$env:LIBCLANG_PATH" >> $env:GITHUB_PATH
-          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+          version=$(python -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])")
+          if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || ($GITHUB_EVENT_NAME == push && $GITHUB_REF_NAME != "v$version") ]]; then
+            echo "Expected a stable tag matching Cargo.toml: v$version" >&2
+            exit 1
+          fi
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Configure LLVM for Windows
+        if: runner.os == 'Windows'
+        run: |
+          $llvm = 'C:\Program Files\LLVM\bin'
+          if (!(Test-Path "$llvm\libclang.dll")) { throw 'Missing LLVM libclang' }
+          "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
+          $llvm >> $env:GITHUB_PATH
+      - name: Install Linux GUI and test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang libclang-dev pkg-config cmake libfontconfig1-dev libfreetype6-dev \
+            libwayland-dev wayland-protocols libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxcb-randr0-dev libegl-dev \
+            libvulkan1 mesa-vulkan-drivers xvfb xauth x11-utils dbus-x11
+      - name: Configure Xcode for Apple Silicon
+        if: runner.os == 'macOS'
+        run: |
+          test "$(uname -m)" = arm64
+          clang_dir="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+          test -f "$clang_dir/libclang.dylib"
+          echo "LIBCLANG_PATH=$clang_dir" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=13.0" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
       - name: Test workspace
         run: cargo test --workspace --locked
       - name: Build GUI and CLI
         run: cargo -Ztrim-paths --config 'profile.release.trim-paths="all"' build --release --locked -p censor-app -p censor-cli
       - name: Smoke-test release detection
-        run: python -B scripts/eval_mosaic.py
-      - name: Package verified runtime and create checksum
+        run: python -B scripts/eval_mosaic.py --binary target/release/${{ matrix.cli }}
+      - name: Check that the Linux GUI opens an X11 window
+        if: runner.os == 'Linux'
+        run: |
+          xvfb-run -a dbus-run-session -- bash -eu -c '
+            target/release/censor-studio &
+            pid=$!
+            trap "kill $pid 2>/dev/null || true" EXIT
+            for i in {1..45}; do
+              kill -0 "$pid"
+              if xwininfo -root -tree | grep -q "Censor Studio"; then exit 0; fi
+              sleep 1
+            done
+            xwininfo -root -tree
+            exit 1'
+      - name: Check macOS binaries
+        if: runner.os == 'macOS'
+        run: |
+          for bin in target/release/censor{,-studio}; do
+            lipo -verify_arch arm64 "$bin"
+            codesign --verify "$bin"
+            otool -L "$bin"
+          done
+      - name: Package Windows with verified CUDA runtime
+        if: runner.os == 'Windows'
         run: python -B scripts/package_windows.py --fetch-runtime
+      - name: Package Unix binaries and test extracted CLI
+        if: runner.os != 'Windows'
+        run: python -B scripts/package_unix.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: windows-x64
+          name: ${{ matrix.platform }}
           path: |
-            target/portable/Censor-Studio-win64.zip
-            target/portable/Censor-Studio-win64.zip.sha256
+            target/portable/${{ matrix.archive }}
+            target/portable/${{ matrix.archive }}.sha256
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
@@ -57,25 +130,29 @@ jobs:
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: windows-x64
-      - name: Verify and publish without replacing existing releases
+          merge-multiple: true
+      - name: Verify all three packages and publish without replacing releases
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          sha256sum --check Censor-Studio-win64.zip.sha256
+          assets=()
+          for archive in Censor-Studio-win64.zip Censor-Studio-linux-x64.tar.gz Censor-Studio-macos-arm64.tar.gz; do
+            sha256sum "$archive" | cmp - "$archive.sha256"
+            assets+=("$archive" "$archive.sha256")
+          done
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG already exists; leaving its assets intact."
             exit 0
           fi
           gh release create "$TAG" --verify-tag --title "Censor Studio $TAG" \
-            --notes 'Extract the entire Windows x64 ZIP. Model weights are not included. See README.md or README.ru.md for setup.' \
-            --generate-notes Censor-Studio-win64.zip Censor-Studio-win64.zip.sha256
+            --notes 'Extract the whole package for Windows x64, Linux x64 (Ubuntu 24.04) or macOS arm64 (Apple Silicon, not notarized). All include GUI, CLI and MCP. Only Windows bundles the CUDA diffusion runtime. No model weights included. See README.md or README.ru.md for setup.' \
+            --generate-notes "${assets[@]}"

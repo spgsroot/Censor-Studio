@@ -935,6 +935,22 @@ impl Engine {
         crate::versions::snapshot(&entry, &self.result_location(&entry))
     }
 
+    pub(crate) fn derive_result(
+        &self,
+        id: &str,
+        version: &str,
+        edit: crate::versions::Edit,
+    ) -> Result<Value> {
+        let entry = self.get_media(id)?;
+        let output = crate::audit::destination(self, &entry)?;
+        let prepared = crate::versions::prepare(&entry, &output, version, edit)?;
+        let _commit = self.inner.commit.lock().unwrap();
+        let entry = self.get_media(id)?;
+        let output = crate::audit::destination(self, &entry)?;
+        self.check_output_path(id, &output, &self.config())?;
+        prepared.commit(&entry, &output)
+    }
+
     pub fn restore_result(&self, id: &str, version: &str) -> Result<Value> {
         let _commit = self.inner.commit.lock().unwrap();
         let mut entry = self.get_media(id)?;

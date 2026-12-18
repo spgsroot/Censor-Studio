@@ -2,6 +2,8 @@ use super::*;
 use crate::{AppConfig, BBox, NewRegion};
 use image::{GrayImage, Luma};
 
+mod candidates;
+
 struct Sample {
     _dir: tempfile::TempDir,
     ledger: Ledger,

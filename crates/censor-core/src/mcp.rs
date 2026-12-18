@@ -469,12 +469,12 @@ fn tool_definitions() -> Vec<Value> {
                 schema(json!({"region_id":{"type":"string"},"patch":patch}), &["region_id","patch"]),
                 schema(json!({"add":add}), &["add"])
             ]}}}), &["media_id","edits"])),
-        tool("audit_results", "Explicit IDs only. run (default): inspect verified live results once and persist QA locally. status: read only; refresh: recheck and clear prior verdict. details:true returns cached findings. ready_to_report is NOT all_passed. No generation.",
-            schema(json!({"media_ids":scoped_ids(64),"mode":{"type":"string","enum":["run","status","refresh"]},"details":{"type":"boolean"},"detectors":detectors}), &["media_ids"])),
+        tool("audit_results", "Explicit IDs only. run (default): inspect verified live results once and persist QA locally. status: read only; report: compact read-only page and evidence summary; refresh: recheck and clear prior verdict. details:true returns cached findings in run/status/refresh. ready_to_report is NOT all_passed. No generation.",
+            schema(json!({"media_ids":scoped_ids(64),"mode":{"type":"string","enum":["run","status","refresh","report"]},"details":{"type":"boolean"},"detectors":detectors}), &["media_ids"])),
         tool("record_review", "Persist a visual decision for one unchanged live result. Use review_id and the same detector selection as audit_results. Never pass on scores alone. Include concrete evidence in note.",
             schema(json!({"media_id":{"type":"string"},"review_id":{"type":"string"},"detectors":detectors,"verdict":{"type":"string","enum":["passed","defective","unverified"]},"visual_checked":{"type":"boolean"},"note":{"type":"string","minLength":1,"maxLength":1000}}),
                 &["media_id","review_id","verdict","visual_checked","note"])),
-        tool("rank_results", "Advisory order of 2-8 generated versions for one image; excludes incomplete checks. Different masks may not be comparable. Never restores or approves.",
+        tool("rank_results", "Advisory order of 2-8 generated or derived versions for one image; excludes incomplete checks. Different masks may not be comparable. Never restores or approves.",
             schema(json!({"media_id":{"type":"string"},"version_ids":{"type":"array","minItems":2,"maxItems":8,"uniqueItems":true,"items":{"type":"string"}},"detectors":detectors}), &["media_id","version_ids"])),
         tool("render_review_sheet", "Create temporary PNGs for 1-16 verified live results. Rows show source left / saved result right; inspect scale and use render_comparison for 1:1 detail. No model calls.",
             schema(json!({"media_ids":scoped_ids(16)}), &["media_ids"])),
@@ -493,6 +493,10 @@ fn tool_definitions() -> Vec<Value> {
             schema(json!({"media_id":{"type":"string"}}), &["media_id"])),
         tool("snapshot_result", "Back up an existing output with CURRENT annotations, e.g. before editing a legacy result. Does not verify alignment.",
             schema(json!({"media_id":{"type":"string"}}), &["media_id"])),
+        tool("import_result_candidate", "Use only for authorized repairs. Archive a static PNG/WebP edit against a verified base version, rejecting ANY change outside its mask. Does not replace the live output, mask or annotations.",
+            schema(json!({"media_id":{"type":"string"},"base_version_id":{"type":"string"},"candidate_path":{"type":"string","description":"Absolute path to the edited image"}}), &["media_id","base_version_id","candidate_path"])),
+        tool("sharpen_result", "Use only for authorized repairs. Create an inactive, locally sharpened version inside bbox AND verified mask. Radius = Gaussian sigma. PNG or WebP output. No generation, no automatic approval or restore.",
+            schema(json!({"media_id":{"type":"string"},"base_version_id":{"type":"string"},"bbox":bbox_schema(),"radius":{"type":"number","minimum":0.5,"maximum":3.0},"amount":{"type":"number","exclusiveMinimum":0,"maximum":1.5}}), &["media_id","base_version_id","bbox","radius","amount"])),
         tool("compare_results", "Compare two saved versions with their respective masks. Omit right_id for the current result. Lower risk is advisory, never an automatic winner.",
             schema(json!({"media_id":{"type":"string"},"left_id":{"type":"string"},"right_id":{"type":"string"},
                 "detectors":inspection_schema()["properties"]["detectors"]}), &["media_id","left_id"])),
@@ -618,7 +622,12 @@ fn region_list(engine:&Engine, media_id:&str, regions:&[Region]) -> Vec<Value> {
 
 async fn call_tool(engine: &Engine, name: &str, args: Value) -> Result<Value> {
     match name {
-        "status" => Ok(engine.status()),
+        "status" => {
+            let mut status = engine.status();
+            status["server_version"] = json!(SERVER_VERSION);
+            status["capabilities"] = json!({"review_report":true,"verified_candidates":true});
+            Ok(status)
+        }
         "get_config" => Ok(serde_json::to_value(engine.config())?),
         "set_config" => {
             let reset = args.get("reset").and_then(Value::as_bool).unwrap_or(false);
@@ -792,6 +801,23 @@ async fn call_tool(engine: &Engine, name: &str, args: Value) -> Result<Value> {
                     ledger.rank(engine,&id,&ids).await
                 }
             }
+        }
+        "import_result_candidate" | "sharpen_result" => {
+            let id = required_str(&args, "media_id")?;
+            let base = required_str(&args, "base_version_id")?;
+            let edit = if name == "import_result_candidate" {
+                crate::versions::Edit::Import(required_str(&args, "candidate_path")?.into())
+            } else {
+                let amount: f32 = serde_json::from_value(args["amount"].clone())?;
+                ensure!(amount > 0.0, "expected positive amount");
+                crate::versions::Edit::Sharpen {
+                    bbox: serde_json::from_value(args["bbox"].clone())?,
+                    radius: serde_json::from_value(args["radius"].clone())?,
+                    amount,
+                }
+            };
+            let engine = engine.clone();
+            tokio::task::spawn_blocking(move || engine.derive_result(&id, &base, edit)).await?
         }
         "list_results" => engine.list_results(&required_str(&args, "media_id")?),
         "snapshot_result" => Ok(json!({"version_id":engine.snapshot_result(&required_str(&args, "media_id")?)?})),
@@ -1118,7 +1144,7 @@ mod tests {
         for expected in ["set_export_dir", "export_outputs", "render_overlay"] {
             assert!(names.contains(&expected), "missing MCP tool {expected}");
         }
-        assert_eq!(names.len(), 41);
+        assert_eq!(names.len(), 43);
         let render = tools
             .iter()
             .find(|tool| tool["name"] == "render_overlay")

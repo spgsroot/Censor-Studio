@@ -1,0 +1,95 @@
+"""Package native Linux x64 or macOS arm64 release binaries with Python 3.11.4+."""
+
+import argparse
+import hashlib
+import io
+import os
+from pathlib import Path
+import platform
+import subprocess
+import tarfile
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+NAME = 'Censor-Studio'
+BINARIES = ('censor', 'censor-studio')
+TARGETS = {
+    ('Linux', 'x86_64'): 'linux-x64',
+    ('Darwin', 'arm64'): 'macos-arm64',
+}
+# Keep the public file list explicit, as in package_windows.py.
+DOCUMENTS = (
+    'README.md', 'README.ru.md', 'skills/censor-studio/SKILL.md',
+    'docs/artifact-qa.md', 'LICENSE-MOSAIC-DETECTOR', 'LICENSE-MIT', 'LICENSE-APACHE',
+    'licenses/NOTICE.txt', 'licenses/Koharu-MIT.txt', 'licenses/tch-MIT.txt',
+    'licenses/NVIDIA-CUDA.txt', 'licenses/stable-diffusion-MIT.txt', 'licenses/ggml-MIT.txt',
+    'docs/images/1.png', 'docs/images/overlay.png', 'docs/images/result.png',
+    'docs/images/qa-shift.png', 'docs/images/overlay-en.png', 'docs/images/result-en.png',
+    'docs/images/overlay-ru.png', 'docs/images/result-ru.png',
+)
+START = b'''Censor Studio - Linux x64 or macOS arm64 (use the matching archive)
+
+Extract the entire archive and open a terminal in Censor-Studio.
+  ./censor --version       Check the CLI
+  ./censor status --json   Inspect local resources
+  ./censor-studio           Launch the GUI in a desktop session
+
+Models and external runtimes are not included. Some features require separate
+setup. Windows runtime instructions in the READMEs do not apply here.
+'''
+
+
+def build_archive(archive, bin_dir):
+    with tarfile.open(archive, 'w:gz', compresslevel=1) as out:
+        for name in BINARIES + DOCUMENTS:
+            binary = name in BINARIES
+            path = (bin_dir if binary else ROOT) / name
+            if path.is_symlink() or not path.is_file():
+                raise SystemExit(f'Expected a regular file: {path}')
+            if binary and not os.access(path, os.X_OK):
+                raise SystemExit(f'Not executable: {path}')
+            # Fresh headers omit local owner names and never encode links.
+            member = tarfile.TarInfo(f'{NAME}/{name}')
+            member.mode = 0o755 if binary else 0o644
+            member.size = path.stat().st_size
+            with path.open('rb') as source:
+                out.addfile(member, source)
+        member = tarfile.TarInfo(f'{NAME}/START.txt')
+        member.size = len(START)
+        out.addfile(member, io.BytesIO(START))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--bin-dir', type=Path, default=ROOT / 'target/release')
+    args = parser.parse_args()
+    host = platform.system(), platform.machine().lower()
+    if host not in TARGETS:
+        parser.error(f'Unsupported host: {host[0]} {host[1]}; expected Linux x64 or macOS arm64')
+
+    dest = ROOT / 'target/portable'
+    dest.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest) as tmp:
+        archive = Path(tmp) / f'{NAME}-{TARGETS[host]}.tar.gz'
+        build_archive(archive, args.bin_dir)
+        with tarfile.open(archive, 'r:gz') as check:
+            check.extractall(tmp, filter='data')
+        extracted = Path(tmp) / NAME
+        for name in BINARIES:
+            path = extracted / name
+            if not path.is_file() or not os.access(path, os.X_OK):
+                raise SystemExit(f'Missing or non-executable archive binary: {name}')
+        subprocess.run(['./censor', '--version'], cwd=extracted, check=True)
+
+        with archive.open('rb') as source:
+            digest = hashlib.file_digest(source, 'sha256').hexdigest()
+        checksum = archive.with_name(archive.name + '.sha256')
+        checksum.write_text(f'{digest}  {archive.name}\n', encoding='ascii', newline='\n')
+        archive.replace(dest / archive.name)
+        checksum.replace(dest / checksum.name)
+        print(f'{dest / archive.name} SHA-256: {digest}')
+
+
+if __name__ == '__main__':
+    main()

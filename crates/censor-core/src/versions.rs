@@ -13,6 +13,9 @@ use sha2::{Digest, Sha256};
 
 use crate::{mask, media, state::Sidecar, types::MediaFile};
 
+mod candidate;
+pub(crate) use candidate::{Edit, prepare};
+
 // Only the first four slots have live destinations. Never interpret stored paths.
 const FILES: [&str; 5] = [
     "result.bin",
@@ -29,10 +32,18 @@ struct Manifest {
     created_at: u128,
     #[serde(default)]
     generated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    derived: Option<candidate::Derivation>,
     source: String,
     location: String,
     dimensions: (u32, u32),
     hashes: [Option<String>; 5],
+}
+
+impl Manifest {
+    fn verified_mask(&self) -> bool {
+        self.generated || self.derived.is_some()
+    }
 }
 
 pub(crate) fn hash(bytes: &[u8]) -> String {
@@ -41,7 +52,10 @@ pub(crate) fn hash(bytes: &[u8]) -> String {
     format!("{:x}", digest.finalize())
 }
 
+// A separate namespace keeps v0.2 readers (deny_unknown_fields) from
+// treating a newer candidate manifest as corruption in a generated history.
 fn valid_id(id: &str) -> bool {
+    let id = id.strip_prefix("d-").unwrap_or(id);
     id.len() == 64
         && id
             .bytes()
@@ -208,8 +222,18 @@ impl Store {
     }
 
     fn save(&self, files: &Files, generated: bool) -> Result<String> {
+        self.publish(files, generated, None)
+    }
+
+    fn publish(
+        &self,
+        files: &Files,
+        generated: bool,
+        derived: Option<candidate::Derivation>,
+    ) -> Result<String> {
         let manifest = Manifest {
             generated,
+            derived,
             created_at: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_millis(),
@@ -219,7 +243,12 @@ impl Store {
             hashes: files.each_ref().map(|f| f.as_deref().map(hash)),
         };
         let bytes = serde_json::to_vec(&manifest)?;
-        let id = hash(&bytes);
+        let digest = hash(&bytes);
+        let id = if manifest.derived.is_some() {
+            format!("d-{digest}")
+        } else {
+            digest
+        };
         let dest = self.root.join(&id);
         if exists(&dest, true)? {
             self.load(&id)?;
@@ -247,8 +276,17 @@ impl Store {
             "missing version"
         );
         let bytes = fs::read(path)?;
-        ensure!(hash(&bytes) == id, "manifest checksum mismatch");
-        Ok(serde_json::from_slice(&bytes)?)
+        ensure!(
+            hash(&bytes) == id.strip_prefix("d-").unwrap_or(id),
+            "manifest checksum mismatch"
+        );
+        let manifest: Manifest = serde_json::from_slice(&bytes)?;
+        ensure!(
+            manifest.derived.is_some() == id.starts_with("d-")
+                && !(manifest.generated && manifest.derived.is_some()),
+            "invalid version provenance"
+        );
+        Ok(manifest)
     }
 
     fn manifest(&self, id: &str) -> Result<Manifest> {
@@ -322,7 +360,7 @@ pub(crate) fn matched_version(media: &MediaFile, output: &Path) -> Result<Option
         if m.location != store.location
             || m.source != store.source
             || m.dimensions != store.dimensions
-            || !m.generated
+            || !m.verified_mask()
             || m.hashes[0].as_ref() != Some(&digest)
         {
             continue;
@@ -343,8 +381,8 @@ pub(crate) fn matched_version(media: &MediaFile, output: &Path) -> Result<Option
 pub(crate) fn review_mask_hash(media: &MediaFile, output: &Path, id: &str) -> Result<String> {
     let (m, _) = Store::open(media, output, false)?.checked_bytes(id)?;
     ensure!(
-        m.generated && m.hashes[0].is_some(),
-        "expected a generated result"
+        m.verified_mask() && m.hashes[0].is_some(),
+        "expected a generated result or verified derivative"
     );
     m.hashes[4].clone().context("missing effective mask")
 }
@@ -390,7 +428,7 @@ pub fn list(media: &MediaFile, output: &Path) -> Result<Value> {
             // Validate all payloads on use; listing must not decode every old image.
             let Ok(m) = store.manifest(&id) else { continue };
             versions.push(
-                json!({"id": id, "created_at_ms": m.created_at, "has_result": m.hashes[0].is_some(), "generated":m.generated}),
+                json!({"id": id, "created_at_ms": m.created_at, "has_result": m.hashes[0].is_some(), "generated":m.generated,"derived":m.derived}),
             );
         }
     }

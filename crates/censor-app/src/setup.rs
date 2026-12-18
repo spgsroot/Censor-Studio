@@ -10,7 +10,7 @@ pub(super) struct Setup {
     selected: Option<PathBuf>,
     pack: Pack,
     active: Option<String>,
-    runtime_found: bool,
+    pub(super) runtime_found: bool,
     pub(super) detector: &'static str,
     running: Option<tokio::task::AbortHandle>,
     progress: String,
@@ -218,10 +218,17 @@ impl CensorApp {
         let setup = &self.setup;
         let missing = setup.pack.missing_bytes();
         let qwen = self.engine.config().qwen;
+        #[cfg(unix)]
+        if !setup.runtime_found {
+            return div().p_4().text_sm().child(tr!(
+                "This build does not bundle native Qwen. Open Media for detection, or set Backend in Settings to comfyui, command or fill (preview).",
+                "Эта сборка не включает нативную библиотеку Qwen. Для детекции откройте «Медиа». В настройках можно выбрать бэкенд comfyui, command или fill (предпросмотр)."
+            ));
+        }
         let mut card = div().flex().flex_col().gap_3().p_4().rounded_md().bg(rgb(PANEL)).text_sm()
             .child(div().text_lg().text_color(rgb(ACCENT)).child(tr!("Inpaint model · Qwen-Image 2.1 Omni", "Модель Inpaint · Qwen-Image 2.1 Omni")))
             .child(tr!("Choose your own GGUF or keep the recommended Q4_K_M. Supporting files are selected automatically.", "Выберите свой GGUF или оставьте рекомендованный Q4_K_M. Вспомогательные файлы подберём автоматически."))
-            .child(tr!("The portable build requires an NVIDIA GPU with a CUDA 13-compatible driver. Detection also works without Inpaint.", "Для portable-сборки нужна видеокарта NVIDIA с драйвером для CUDA 13. Детекция работает и без Inpaint."));
+            .child(tr!("The Windows CUDA build requires an NVIDIA GPU with a CUDA 13-compatible driver. Detection also works without Inpaint.", "Для Windows-сборки CUDA нужна видеокарта NVIDIA с драйвером для CUDA 13. Детекция работает и без Inpaint."));
         if !is_native(&qwen) {
             card = card.child(tf!(
                 "Currently using {}. Setup will switch Inpaint to native.",
@@ -258,7 +265,7 @@ impl CensorApp {
                     tr!("Download folder…", "Папка загрузки…"),
                     |this, _, cx| {
                         if let Some(root) = rfd::FileDialog::new()
-                            .set_title(tr!("Inpaint model folder (NTFS)", "Папка для моделей Inpaint (NTFS)"))
+                            .set_title(tr!("Inpaint model folder", "Папка для моделей Inpaint"))
                             .pick_folder()
                         {
                             this.setup.root = root;
@@ -281,7 +288,7 @@ impl CensorApp {
             } else if missing == 0 {
                 tr!("All files found. No download needed.", "Все файлы найдены. Загрузка не нужна.").into()
             } else {
-                tf!("Up to {:.2} GB from Hugging Face, including missing LoRA, VAE, encoder and Vision files. Requires an NTFS drive.", "С Hugging Face: до {:.2} ГБ · включая недостающие LoRA, VAE, энкодер и Vision. Нужен диск NTFS.", missing as f64/1e9)
+                tf!("Up to {:.2} GB from Hugging Face, including missing LoRA, VAE, encoder and Vision files. Use NTFS on Windows.", "С Hugging Face: до {:.2} ГБ · включая недостающие LoRA, VAE, энкодер и Vision. В Windows используйте NTFS.", missing as f64/1e9)
             }));
         let mut actions = div().flex().items_center().gap_2();
         if setup.running.is_some() {
