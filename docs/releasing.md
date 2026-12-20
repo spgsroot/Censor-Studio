@@ -14,6 +14,8 @@ In **Actions → Desktop release → Run workflow**, select a branch. Three nati
 
 All use Rust nightly `2026-10-06`, libclang, Python 3.12 and `Cargo.lock`. CI sets `CARGO_PROFILE_RELEASE_LTO=off` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16` to bound linker memory. No GPU, credentials or model files are required. The Windows builder also uses Visual Studio's x64 redistributables.
 
+On the build host, install the graph exporter dependencies with `python -m pip install numpy==2.5.3 onnx==1.22.0 safetensors==0.8.0` under Python 3.12. End users do not need Python.
+
 ### Linux and macOS
 
 On Ubuntu install the packages from **Install Linux GUI and test dependencies** in `.github/workflows/release.yml`. GPUI uses X11 and Wayland. On an Apple Silicon Mac use full Xcode, set `LIBCLANG_PATH="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"` and `MACOSX_DEPLOYMENT_TARGET=13.0` in the environment. Metal shaders compile at runtime. Use a native shell on the target architecture:
@@ -28,7 +30,13 @@ python3 -B scripts/package_unix.py
 (cd target/portable && shasum -a 256 -c Censor-Studio-*.tar.gz.sha256)
 ```
 
-The Unix archives contain `censor`, `censor-studio`, documentation, examples, the Pi skill and notices. No inference libraries, weights, notarization or installer are included. In a desktop session, verify window creation, file dialogs and detection separately. An X11 smoke test does not exercise Wayland; inspecting Mach-O files does not test the macOS UI.
+The Unix archives include LaMa Manga and ONNX Runtime (CUDA on Linux x64, Core ML on Apple Silicon, CPU fallback on both), but not native Qwen, Torch, notarization or an installer. Verify file dialogs and window creation separately. An X11 smoke test does not exercise Wayland; inspecting Mach-O files does not test the macOS UI.
+
+### Offline models
+
+Both packagers verify the pinned runtime and model inputs. The exporter replaces the learned tensors in Carve's 512 × 512 graph with Koharu's `mayocream/lama-manga` weights. Only the verified `models/lama-manga.onnx` is distributed. Run `python -B scripts/onnx_assets.py --output target/release` to stage the files beside a development build. Keep `target/onnx-cache` for offline packaging. The extracted CLI must detect a synthetic grid and inpaint it with LaMa Manga before the archive is accepted. Check `onnx_provider` in the output of `inpaint --json` on hardware: `cuda` on supported NVIDIA systems, `coreml` on Apple Silicon, `cpu` for fallback or `--device cpu`.
+
+For a **private** build only, `python scripts/export_eromangaseg_onnx.py --model PATH_TO_MODEL_PT` converts the pinned local Koharu TorchScript model and compares its probability map against ONNX on CPU. The exporter requires PyTorch, ONNX, ONNX Runtime, NumPy and psutil. Pass `--local-detector target/onnx/models/eromanga-seg/model.onnx` to the packager for a separate `-local` archive. Never publish this archive: redistribution rights for these weights have not been established. Public CI rejects that flag.
 
 ### Windows
 
@@ -45,7 +53,7 @@ python -B scripts/eval_mosaic.py
 python -B scripts/package_windows.py --fetch-runtime
 ```
 
-The packager fetches the Koharu diffusion CUDA archive and NVIDIA cuBLAS Windows wheel, verifies SHA-256 **before extraction**, and reads only three named DLLs. It does not install the wheel. The Visual C++ DLLs come from the installed MSVC redistributable directory. For an offline build omit `--fetch-runtime` and use `--diffusion`, `--cuda` and `--crt` if the defaults do not apply. If the Cargo target directory differs, supply `--bin-dir`. When upgrading a runtime, verify the upstream release and hashes, ABI, licensing and `licenses/` notices together.
+The packager fetches the Koharu diffusion archive and NVIDIA wheels, verifies SHA-256 **before extraction**, and copies only listed libraries and notices. It does not install the wheels. The Visual C++ DLLs come from the installed MSVC redistributable directory. For an offline build populate `--onnx-cache`, omit `--fetch-runtime` and use `--diffusion` and `--crt` if the defaults do not apply. If the Cargo target directory differs, supply `--bin-dir`. When upgrading a runtime, verify the upstream release and hashes, ABI, licensing and `licenses/` notices together.
 
 ## Publish a stable version
 
@@ -66,4 +74,4 @@ The packager fetches the Koharu diffusion CUDA archive and NVIDIA cuBLAS Windows
    if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $expected) { throw 'Checksum mismatch' }
    ```
 
-The packager checks ZIP extraction and DLL loading, not GPU inference. Before announcing a release, extract the entire ZIP, launch the GUI, check `censor.exe status --json` and test the bundled sample. Model downloads and GPU-specific verification are separate from CI.
+The packager checks ZIP extraction, DLL loading and automatic inference. A CPU-only builder cannot confirm GPU inference. Before announcing a release, extract the ZIP, launch the GUI, check `censor.exe status --json` and test the bundled sample. Verify optional Qwen installation and each accelerator on matching hardware.

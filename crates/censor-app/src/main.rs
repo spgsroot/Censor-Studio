@@ -114,8 +114,7 @@ impl CensorApp {
         let media_list = engine.list_media();
         let config = engine.config();
         let setup = setup::Setup::new(&config);
-        // Unix packages ship without a native runtime. Start on Media instead of a blocked setup screen.
-        let onboarding = (cfg!(windows) || setup.runtime_found) && setup.needs_setup(&config);
+        let onboarding = setup.needs_setup(&config);
         let mut app = Self {
             engine,
             setup,
@@ -137,7 +136,7 @@ impl CensorApp {
             active_field: None,
             focuses: HashMap::new(),
             status: if onboarding {
-                tr!("Set up an Inpaint model or go to Media to run detection.", "Подключите модель Inpaint или перейдите в «Медиа» для детекции.").into()
+                tr!("Check the selected Inpaint model or open Media for detection.", "Проверьте выбранную модель Inpaint или откройте «Медиа» для детекции.").into()
             } else { tr!("Ready. Add images or a folder.", "Готово. Добавьте изображения или папку.").into() },
             busy: None,
             http_task: None,
@@ -701,7 +700,7 @@ impl CensorApp {
                             "Inpaint complete: {output} (windows: {}, regions: {}, backend: {}, {} ms){}", "Inpaint готов: {output} (окон: {}, регионов: {}, backend: {}, {} ms){}",
                             report.windows,
                             report.regions,
-                            report.backend,
+                            report.onnx_provider.as_deref().map_or_else(|| report.backend.clone(), |p| format!("LaMa Manga · {p}")),
                             report.duration_ms,
                             if report.warnings.is_empty() {
                                 String::new()
@@ -1341,7 +1340,7 @@ impl CensorApp {
             .border_color(rgb(BORDER));
         for (tab, label) in [
             (Tab::Media, tr!("Media", "Медиа")),
-            (Tab::Setup, tr!("Inpaint model", "Модель Inpaint")),
+            (Tab::Setup, tr!("Models", "Модели")),
             (Tab::Settings, tr!("Settings", "Настройки")),
             (Tab::Mcp, tr!("MCP / Hooks", "MCP / Хуки")),
         ] {
@@ -1700,7 +1699,7 @@ impl CensorApp {
                     region.id.clone(),
                     region.kind,
                     tf!(
-                        "{} {} @{},{} {}x{} conf {:.2}", "{} {} @{},{} {}x{} увер. {:.2}",
+                        "{} {} @{},{} {}x{} score {:.2}", "{} {} @{},{} {}x{} балл {:.2}",
                         region_name(&region.kind),
                         region.label.clone().unwrap_or_default(),
                         region.bbox.x,
@@ -1998,8 +1997,8 @@ impl CensorApp {
             .child(self.input_row(cx, tr!("Mask blur (px)", "Размытие (пкс)"), "s_mask_blur", "4.0"))
             .child(self.input_row(cx, tr!("Min. area", "Мин. площадь"), "s_min_region_area", "48"))
             .child(self.input_row(cx, tr!("Merge gap (px)", "Зазор (пкс)"), "s_merge_gap", "6"))
-            .child(self.input_row(cx, tr!("Device", "Устройство"), "s_device", "auto / cpu / cuda:0"))
-            .child(self.input_row(cx, tr!("Path to model.pt", "Путь к model.pt"), "s_model_path", tr!("Auto (Koharu cache)", "авто (кэш koharu)")));
+            .child(self.input_row(cx, tr!("Detector + LaMa", "Детектор и LaMa"), "s_device", "auto / cpu / cuda:0"))
+            .child(self.input_row(cx, tr!("Detector file", "Файл детектора"), "s_model_path", tr!("Auto or path to .onnx / .pt", "Авто или путь к .onnx / .pt")));
         content = content.child(section);
 
         // Qwen section.
@@ -2013,9 +2012,10 @@ impl CensorApp {
             .border_1()
             .border_color(rgb(BORDER))
             .w_full()
-            .child(div().text_lg().text_color(rgb(ACCENT)).child("Qwen-Image 2.1 (inpaint)"));
+            .child(div().text_lg().text_color(rgb(ACCENT)).child("Inpaint"))
+            .child(tr!("LaMa Manga uses the mask only. Prompts and generation settings apply to other models.", "LaMa Manga использует только маску. Промпты и параметры генерации относятся к другим моделям."));
         section = section
-            .child(self.input_row(cx, tr!("Backend", "Бэкенд"), "s_backend", "native / fill / comfyui / command"))
+            .child(self.input_row(cx, tr!("Backend", "Бэкенд"), "s_backend", "lama / native / fill / comfyui / command"))
             .child(self.input_row(cx, tr!("Global prompt", "Глобальный промпт"), "s_prompt", tr!("prompt", "промпт")))
             .child(self.input_row(cx, tr!("Negative prompt", "Негативный промпт"), "s_negative_prompt", tr!("negative", "негативный")))
             .child(self.input_row(cx, tr!("Steps", "Шаги"), "s_steps", "8"))

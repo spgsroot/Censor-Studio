@@ -139,6 +139,345 @@ pub(super) fn solid_stack(rgb: &[u8], width: usize, height: usize) -> Option<Pla
     (covered * 4 >= black * 3).then_some(placement)
 }
 
+/// A lossless overlay can touch hundreds of near-black line-art pixels. Separate
+/// its exact fill before admitting the darker shades used by the JPEG path.
+fn flat_strokes(page: &Page<'_>, height: usize, ink: &[u8], mask: &mut [u8]) {
+    let width = page.width;
+    let core = open(ink, width, height, &disk(2));
+    let (labels, components) = label_components(&core, width, height);
+    drop(core);
+    let mut candidates = Vec::new();
+    for (i, c) in components.iter().enumerate().skip(1) {
+        if c.area < 120 {
+            continue;
+        }
+        let mut s = Shape::new(i as u32, c);
+        if !s.is_bar() || s.thickness < 6. {
+            continue;
+        }
+        let fill = f64::from(s.area) / (s.length * s.thickness);
+        // Reject sparse outlines and tapered ovals before measuring pen width.
+        if !(0.18..=1.03).contains(&fill) {
+            continue;
+        }
+        if fill < 0.96 {
+            // A bent stroke has a wide moment box but a stable pen diameter.
+            let (radius, widest) = stroke_profile(&labels, width, &s);
+            if radius < 3. || widest > 1.15 * radius {
+                continue;
+            }
+            s.thickness = 2. * radius;
+            if !(0.86..=1.12).contains(&(f64::from(s.area) / (s.thickness * s.length))) {
+                continue;
+            }
+        }
+        if s.length < 2.8 * s.thickness {
+            continue;
+        }
+        // Require artwork beside the fill. Parallel paper rules or flat
+        // swatches alone are insufficient, even when perfectly rectangular.
+        let textured = [-1., 1.].into_iter().any(|side| {
+            let v = side * (s.thickness * 0.5 + 2.);
+            let (mut count, mut lo, mut hi) = (0, 255, 0);
+            for j in 0..24 {
+                let u = (j as f64 - 11.5) * s.length / 26.;
+                let x = (s.center[0] + u * s.cos - v * s.sin).round() as isize;
+                let y = (s.center[1] + u * s.sin + v * s.cos).round() as isize;
+                if (x as usize) < width && (y as usize) < height {
+                    let p = page.luma(x as usize, y as usize);
+                    if p > 0 {
+                        lo = lo.min(p);
+                        hi = hi.max(p);
+                        count += 1;
+                    }
+                }
+            }
+            count >= 8 && hi > lo + 24
+        });
+        if textured {
+            candidates.push(s);
+        }
+    }
+    let mut accepted = vec![false; components.len()];
+    accept_pairs(&mut candidates, &mut accepted);
+    let mut covered = vec![0_u32; components.len()];
+    for (pixel, &label) in mask.iter_mut().zip(&labels) {
+        if accepted[label as usize] {
+            *pixel = 255;
+        } else if *pixel != 0 {
+            covered[label as usize] += 1;
+        }
+    }
+    for (i, c) in components.iter().enumerate().skip(1) {
+        if c.area >= 64 && !accepted[i] && covered[i] * 2 < c.area {
+            flat_network(page, height, ink, &labels, &Shape::new(i as u32, c), mask);
+        }
+    }
+}
+
+/// Recover hard-edged pen networks without treating their moment box as a bar.
+/// Opposite bright edges distinguish an opaque stroke from soft black artwork;
+/// inscribed disks stop a touching dark region from joining the whole component.
+fn flat_network(
+    page: &Page<'_>,
+    height: usize,
+    ink: &[u8],
+    labels: &[u32],
+    shape: &Shape,
+    mask: &mut [u8],
+) {
+    let width = page.width;
+    // A tapered oval overfills its moment box. A hollow panel traces all
+    // four sides of its pixel box, even when the artwork inside is textured.
+    let w = shape.max_x - shape.min_x + 1;
+    let h = shape.max_y - shape.min_y + 1;
+    if f64::from(shape.area) > 1.03 * shape.length * shape.thickness {
+        return;
+    }
+    if (shape.area as usize) * 2 < w * h
+        && [shape.min_y, shape.max_y].into_iter().all(|y| {
+            let row = &labels[y * width + shape.min_x..][..w];
+            row.iter().filter(|&&id| id == shape.label).count() * 4 >= w * 3
+        })
+        && [shape.min_x, shape.max_x].into_iter().all(|x| {
+            (shape.min_y..=shape.max_y)
+                .filter(|&y| labels[y * width + x] == shape.label)
+                .count() * 4 >= h * 3
+        })
+    {
+        return;
+    }
+    let (mut count, mut bright, mut texture, mut sum, mut squares) = (0_u64, 0_u64, 0_u64, 0_u64, 0_u64);
+    for y in shape.min_y.saturating_sub(1)..=(shape.max_y + 1).min(height - 1) {
+        for x in shape.min_x.saturating_sub(1)..=(shape.max_x + 1).min(width - 1) {
+            if ink[y * width + x] != 0 {
+                continue;
+            }
+            let Some((dx, dy)) = [(0_isize, -1_isize), (-1, 0), (1, 0), (0, 1)]
+                .into_iter().find(|&(dx, dy)| {
+                    let (nx, ny) = (x as isize + dx, y as isize + dy);
+                    (nx as usize) < width && (ny as usize) < height
+                        && labels[ny as usize * width + nx as usize] == shape.label
+                })
+            else {
+                continue;
+            };
+            count += 1;
+            bright += u64::from(page.luma(x, y) > 60);
+            // Measure artwork beyond the antialiased edge, not its grey ramp.
+            let (nx, ny) = (x as isize - 3 * dx, y as isize - 3 * dy);
+            if (nx as usize) < width && (ny as usize) < height {
+                let value = u64::from(page.luma(nx as usize, ny as usize));
+                if value > 60 {
+                    texture += 1;
+                    sum += value;
+                    squares += value * value;
+                }
+            }
+        }
+    }
+    // A black rule on flat paper is not enough; require a textured, abrupt rim.
+    if count < 16 || bright * 20 < count * 11 || texture < 16
+        || squares * texture < sum * sum + 24 * 24 * texture * texture
+    {
+        return;
+    }
+    let (local_width, local_height) = (w + 2, h + 2);
+    let distance = component_distances(labels, width, shape);
+    let directions: [_; 16] = std::array::from_fn(|i| {
+        let (sin, cos) = (i as f64 * std::f64::consts::PI / 16.).sin_cos();
+        (cos, sin)
+    });
+    let mut seeds = Vec::new();
+    for y in 1..local_height - 1 {
+        for x in 1..local_width - 1 {
+            let squared = distance[y * local_width + x];
+            if squared < 7 || !(0..3).all(|dy| {
+                (0..3).all(|dx| distance[(y + dy - 1) * local_width + x + dx - 1] <= squared)
+            }) {
+                continue;
+            }
+            let radius = f64::from(squared).sqrt();
+            let (px, py) = (shape.min_x + x - 1, shape.min_y + y - 1);
+            let hard_edges = directions.iter().any(|&(cos, sin)| {
+                [-1., 1.].into_iter().all(|side| {
+                    let nx = (px as f64 + side * (radius + 1.5) * cos).round() as isize;
+                    let ny = (py as f64 + side * (radius + 1.5) * sin).round() as isize;
+                    (nx as usize) >= width || (ny as usize) >= height
+                        || page.luma(nx as usize, ny as usize) > 60
+                })
+            });
+            if hard_edges {
+                seeds.push((px, py, radius));
+            }
+        }
+    }
+    if seeds.len() < 8 {
+        return;
+    }
+    let radius = median(seeds.iter().map(|seed| seed.2).collect());
+    if f64::from(shape.area) < 12. * radius * radius {
+        return;
+    }
+    for (x, y, radius) in seeds {
+        let reach = (radius + 1.).ceil() as usize;
+        for ny in y.saturating_sub(reach)..=(y + reach).min(height - 1) {
+            for nx in x.saturating_sub(reach)..=(x + reach).min(width - 1) {
+                let (dx, dy) = (nx.abs_diff(x), ny.abs_diff(y));
+                let index = ny * width + nx;
+                if ink[index] != 0 && (dx * dx + dy * dy) as f64 <= (radius + 1.).powi(2) {
+                    mask[index] = 255;
+                }
+            }
+        }
+    }
+}
+
+/// Full-resolution opaque ink. Compressed monochrome strokes need a stack
+/// of three; exact fills also admit pairs and hard-edged strokes on texture.
+pub(super) fn add_opaque_strokes(rgb: &[u8], width: usize, height: usize, mask: &mut [u8]) {
+    let scale = (width.max(height) as f64 / REFERENCE_EXTENT).clamp(0.5, 2.0);
+    let mut exact = 0usize;
+    let mut ink: Vec<u8> = rgb.chunks_exact(3).map(|p| {
+        exact += usize::from(p == [0; 3]);
+        u8::from(p[0].max(p[1]).max(p[2]) <= 34)
+    }).collect();
+    if exact == 0 && !ink.contains(&1) {
+        return;
+    }
+    let offsets = disk((2. * scale).round() as usize);
+    let mut core = open(&ink, width, height, &offsets);
+    let (labels, components) = label_components(&core, width, height);
+    let mut accepted = vec![false; components.len()];
+    let mut candidates = Vec::new();
+    let mut monochrome = Vec::new();
+    for (i, c) in components.iter().enumerate().skip(1) {
+        if f64::from(c.area) < 80. * scale * scale {
+            continue;
+        }
+        let s = Shape::new(i as u32, c);
+        if !s.is_bar() || s.length < 18. * scale || s.length > 480. * scale
+            || s.thickness < 5. * scale || s.thickness > 52. * scale
+            || f64::from(s.area) < 0.96 * s.length * s.thickness
+            || c.min_x == 0 || c.min_y == 0 || c.max_x + 1 == width || c.max_y + 1 == height
+        {
+            continue;
+        }
+        // Tapered brush strokes extend well beyond the rectangle predicted by
+        // their second moments. Don't let them confirm a neighbouring stroke.
+        let (cos, sin) = (s.cos.abs(), s.sin.abs());
+        let span = (c.max_x - c.min_x).max(c.max_y - c.min_y) + 1;
+        let expected = s.length * cos.max(sin) + s.thickness * cos.min(sin);
+        if span as f64 > expected + (0.05 * expected).max(3.) {
+            continue;
+        }
+        // Sample both long sides and the centre. Paper rules, dark folds and
+        // gutters lack either a flat core or artwork on both sides.
+        let sample = |u: f64, v: f64| {
+            let x = (s.center[0] + u * s.cos - v * s.sin).round();
+            let y = (s.center[1] + u * s.sin + v * s.cos).round();
+            if x < 0. || y < 0. || x >= width as f64 || y >= height as f64 {
+                return None;
+            }
+            let off = (y as usize * width + x as usize) * 3;
+            Some(&rgb[off..off + 3])
+        };
+        let mut bright = [0; 2];
+        let mut coloured = [0; 2];
+        let mut toned = [0; 2];
+        let mut centre = 0u32;
+        for j in 0..16 {
+            let u = (j as f64 - 7.5) * s.length / 18.;
+            centre += sample(u, 0.).map_or(765, |p| p.iter().map(|&v| u32::from(v)).sum());
+            for (side, sign) in [-1., 1.].into_iter().enumerate() {
+                if let Some(p) = sample(u, sign * (s.thickness * 0.5 + 4. * scale)) {
+                    let peak = p[0].max(p[1]).max(p[2]);
+                    bright[side] += usize::from(peak > 60);
+                    coloured[side] += usize::from(peak - p[0].min(p[1]).min(p[2]) > 18);
+                    toned[side] += usize::from(peak > 60 && 255 - peak > 18);
+                }
+            }
+        }
+        if centre > 16 * 3 * 6 || bright.iter().any(|&v| v < 10) {
+            continue;
+        }
+        let clear_ends = || [-1., 1.].into_iter().all(|sign| {
+            // A thin outline may cross the centre of an otherwise clear cap.
+            [-0.4, -0.2, 0., 0.2, 0.4].into_iter().filter(|v| {
+                sample(sign * (s.length * 0.5 + 4. * scale), v * s.thickness)
+                    .is_some_and(|p| p.iter().any(|&v| v > 60))
+            }).count() >= 3
+        });
+        if coloured.iter().any(|&v| v < 6) {
+            if toned.iter().all(|&v| v >= 6)
+                && s.length >= 30. * scale && s.length >= 3. * s.thickness && clear_ends()
+            {
+                monochrome.push(s);
+            }
+            continue;
+        }
+        // A singleton needs stronger evidence than a pair. Do not extrapolate
+        // clipped ink or flat black rules running into a panel boundary.
+        accepted[i] = s.length >= 30. * scale && s.length >= 3. * s.thickness
+            && bright.iter().all(|&v| v >= 14) && coloured.iter().all(|&v| v >= 13)
+            && clear_ends();
+        candidates.push(s);
+    }
+    if monochrome.len() >= MIN_STACK_BARS {
+        let indices: Vec<_> = (0..monochrome.len()).collect();
+        for stack in find_stacks(&monochrome, &indices, MIN_STACK_LENGTH * scale) {
+            for index in stack {
+                accepted[monochrome[index].label as usize] = true;
+            }
+        }
+    }
+    accept_pairs(&mut candidates, &mut accepted);
+    let page = Page { rgb, width };
+    if accepted.contains(&true) {
+        let pixels: Vec<_> = labels.iter().enumerate()
+            .filter_map(|(i, &id)| accepted[id as usize].then_some(i)).collect();
+        // Recover the ink, not the enclosing rectangle or the space between bars.
+        core.fill(0);
+        stamp(&pixels, width, height, &offsets, &mut core, |i| ink[i] != 0);
+        for (i, &v) in core.iter().enumerate() {
+            if v == 0 { continue; }
+            let (x, y) = (i % width, i / width);
+            for ny in y.saturating_sub(1)..=(y + 1).min(height - 1) {
+                for nx in x.saturating_sub(1)..=(x + 1).min(width - 1) {
+                    if page.luma(nx, ny) <= DARK_LUMA {
+                        mask[ny * width + nx] = 255;
+                    }
+                }
+            }
+        }
+    }
+    drop(core);
+    drop(labels);
+    drop(components);
+    if exact >= 64 {
+        for (flag, p) in ink.iter_mut().zip(rgb.chunks_exact(3)) {
+            *flag = u8::from(p == [0; 3]);
+        }
+        flat_strokes(&page, height, &ink, mask);
+    }
+}
+
+fn accept_pairs(candidates: &mut [Shape], accepted: &mut [bool]) {
+    // Sweep in reading order. Never compare every glyph with every other glyph.
+    candidates.sort_by_key(|s| s.center[1] as usize);
+    for (i, a) in candidates.iter().enumerate() {
+        for b in &candidates[i + 1..] {
+            if b.center[1] - a.center[1] > 12. * a.thickness + a.length {
+                break;
+            }
+            if (0.6..=1.7).contains(&(a.thickness / b.thickness)) && side_by_side(a, b) {
+                accepted[a.label as usize] = true;
+                accepted[b.label as usize] = true;
+            }
+        }
+    }
+}
+
 /// Refines per-pixel scores into a censorship-bar mask.
 ///
 /// `rgb` is the original page (`width * height * 3` bytes) and `levels` holds
@@ -672,8 +1011,8 @@ fn nearest_squared(
     nearest
 }
 
-/// Median half-width of a component's strokes and its widest inscribed radius.
-fn stroke_profile(labels: &[u32], width: usize, shape: &Shape) -> (f64, f64) {
+/// Padded distances to the outside of one component, not to neighbouring ink.
+fn component_distances(labels: &[u32], width: usize, shape: &Shape) -> Vec<u32> {
     let inner_width = shape.max_x - shape.min_x + 1;
     let inner_height = shape.max_y - shape.min_y + 1;
     let (local_width, local_height) = (inner_width + 2, inner_height + 2);
@@ -686,14 +1025,22 @@ fn stroke_profile(labels: &[u32], width: usize, shape: &Shape) -> (f64, f64) {
             }
         }
     }
-    let distance = squared_distance(&outside, local_width, local_height);
+    squared_distance(&outside, local_width, local_height)
+}
+
+/// Median half-width of a component's strokes and its widest inscribed radius.
+fn stroke_profile(labels: &[u32], width: usize, shape: &Shape) -> (f64, f64) {
+    let inner_width = shape.max_x - shape.min_x + 1;
+    let inner_height = shape.max_y - shape.min_y + 1;
+    let local_width = inner_width + 2;
+    let distance = component_distances(labels, width, shape);
     let mut widest = 0_u32;
     let mut ridge = Vec::new();
     for y in 1..=inner_height {
         for x in 1..=inner_width {
             let index = y * local_width + x;
             let squared = distance[index];
-            if outside[index] != 0 {
+            if squared == 0 {
                 continue;
             }
             widest = widest.max(squared);
@@ -1169,6 +1516,164 @@ mod tests {
         }
         for y in [40, 110, 170, 240] {
             assert!(!canvas.set(&mask, 300, y), "stroke at y={y}");
+        }
+    }
+
+    #[test]
+    fn opaque_pair_and_isolated_strip_preserve_gaps_and_ignore_paper_rules() {
+        let mut canvas = Canvas::new(900, 600);
+        for row in canvas.rgb.chunks_exact_mut(900 * 3).take(350) {
+            for p in row.chunks_exact_mut(3) {
+                p.copy_from_slice(&[172, 119, 90]);
+            }
+        }
+        for y in [70, 91, 410, 431, 452] {
+            canvas.block(50, y, 108, y + 8);
+        }
+        canvas.bar(rod(350., 150., 65., 10., 28.));
+        canvas.block(0, 230, 160, 240);
+        canvas.block(470, 200, 520, 208);
+        canvas.block(450, 203, 560, 204);
+        for y in [100, 136] {
+            for dx in -80_i32..=80 {
+                let half = (9. * (1. - (dx as f64 / 80.).powi(2)).sqrt()).round() as usize;
+                let x = (700 + dx) as usize;
+                canvas.block(x, y - half, x + 1, y + half + 1);
+            }
+        }
+        let mut mask = vec![0; 900 * 600];
+        add_opaque_strokes(&canvas.rgb, 900, 600, &mut mask);
+        for (x, y) in [(70, 73), (69, 96), (350, 150), (495, 204)] {
+            assert_eq!(mask[y * 900 + x], 255);
+        }
+        for (x, y) in [(70, 83), (70, 415), (80, 235), (455, 203), (700, 100), (700, 136)] {
+            assert_eq!(mask[y * 900 + x], 0);
+        }
+    }
+
+    #[test]
+    fn flat_pair_separates_from_near_black_ink_without_painting_the_gap() {
+        let mut canvas = Canvas::new(192, 120);
+        for (i, p) in canvas.rgb.chunks_exact_mut(3).enumerate() {
+            p.fill(if i % 192 % 11 < 3 { 12 } else { 216 });
+        }
+        for y in [28, 54] {
+            canvas.block(36, y, 156, y + 12);
+        }
+        let mut mask = vec![0; 192 * 120];
+        add_opaque_strokes(&canvas.rgb, 192, 120, &mut mask);
+        for y in [30, 59] {
+            assert_eq!(mask[y * 192 + 80], 255);
+        }
+        assert_eq!(mask[45 * 192 + 88], 0);
+        assert!(mask.iter().zip(canvas.rgb.chunks_exact(3)).all(|(&m, p)| m == 0 || p[0] == 0));
+    }
+
+    #[test]
+    fn tiny_opaque_network_and_clipped_stroke_do_not_need_a_parallel_stack() {
+        let mut canvas = Canvas::new(120, 100);
+        for (i, p) in canvas.rgb.chunks_exact_mut(3).enumerate() {
+            p.fill(if (i % 120 + i / 120 * 7) % 13 < 5 { 95 } else { 235 });
+        }
+        canvas.block(17, 22, 44, 28);
+        canvas.block(27, 12, 33, 39);
+        canvas.bar(rod(75., 22., 35., 8., 15.));
+        canvas.bar(rod(105., 70., 80., 12., -30.));
+        let mut mask = vec![0; 120 * 100];
+        add_opaque_strokes(&canvas.rgb, 120, 100, &mut mask);
+        for (x, y) in [(27, 25), (20, 25), (75, 22), (100, 73), (117, 63)] {
+            assert_eq!(mask[y * 120 + x], 255, "opaque ink at ({x}, {y})");
+        }
+        assert_eq!(mask[50 * 120 + 60], 0);
+        assert!(mask.iter().zip(canvas.rgb.chunks_exact(3)).all(|(&m, p)| m == 0 || p[0] == 0));
+    }
+
+    #[test]
+    fn textured_paper_does_not_turn_frames_or_tapered_ovals_into_strokes() {
+        let mut canvas = Canvas::new(280, 160);
+        for (i, p) in canvas.rgb.chunks_exact_mut(3).enumerate() {
+            p.fill(if (i % 280 + i / 280 * 7) % 13 < 5 { 95 } else { 235 });
+        }
+        for y in [20, 60] {
+            canvas.block(40, y, 241, y + 6);
+        }
+        for x in [40, 235] {
+            canvas.block(x, 20, x + 6, 66);
+        }
+        for dx in -46_i32..=46 {
+            let half = (5. * (1. - (dx as f64 / 46.).powi(2)).sqrt()).round() as usize;
+            let x = (140 + dx) as usize;
+            canvas.block(x, 110 - half, x + 1, 111 + half);
+        }
+        let mut mask = vec![0; 280 * 160];
+        add_opaque_strokes(&canvas.rgb, 280, 160, &mut mask);
+        assert!(mask.iter().all(|&pixel| pixel == 0));
+    }
+
+    #[test]
+    fn flat_network_requires_a_hard_textured_rim_and_ignores_touching_soft_ink() {
+        let mut canvas = Canvas::new(180, 130);
+        for (i, p) in canvas.rgb.chunks_exact_mut(3).enumerate() {
+            p.fill(if (i % 180 + i / 180 * 7) % 13 < 5 { 95 } else { 235 });
+        }
+        // A broad soft-edged black region touches a narrower opaque crossing.
+        for y in 25..60 {
+            for x in 15..60 {
+                let edge = (x - 15).min(59 - x).min((y - 25).min(59 - y));
+                let value = if edge < 3 { 12 } else { 0 };
+                canvas.rgb[(y * 180 + x) * 3..][..3].fill(value);
+            }
+        }
+        canvas.block(55, 40, 145, 50);
+        canvas.block(110, 30, 120, 80);
+        let mut mask = vec![0; 180 * 130];
+        add_opaque_strokes(&canvas.rgb, 180, 130, &mut mask);
+        assert_eq!(mask[45 * 180 + 100], 255);
+        assert_eq!(mask[35 * 180 + 115], 255);
+        assert_eq!(mask[50 * 180 + 35], 0, "soft black fill must not flood in");
+
+        // The same exact network on untextured paper has no overlay evidence.
+        let mut plain = Canvas::new(60, 60);
+        plain.block(10, 25, 50, 31);
+        plain.block(25, 10, 31, 50);
+        let mut mask = vec![0; 60 * 60];
+        add_opaque_strokes(&plain.rgb, 60, 60, &mut mask);
+        assert!(mask.iter().all(|&pixel| pixel == 0));
+    }
+
+    #[test]
+    fn monochrome_opaque_stacks_need_three_strips_and_preserve_the_gaps() {
+        for degrees in [0_f64, 23.] {
+            for count in [2, 3] {
+                let mut canvas = Canvas::new(400, 620);
+                canvas.rgb.fill(235);
+                let (sin, cos) = degrees.to_radians().sin_cos();
+                for index in 0..count {
+                    let offset = (index as f64 - 1.) * 32.;
+                    canvas.bar(rod(200. - offset * sin, 180. + offset * cos, 92., 10., degrees));
+                }
+                // A separate outlined drawing must not join the stack.
+                for (left, top, right, bottom) in [
+                    (25, 400, 75, 402), (25, 430, 75, 432),
+                    (25, 400, 27, 432), (73, 400, 75, 432),
+                ] {
+                    canvas.block(left, top, right, bottom);
+                }
+                let mut mask = vec![0; 400 * 620];
+                add_opaque_strokes(&canvas.rgb, 400, 620, &mut mask);
+                for index in 0..count {
+                    let offset = (index as f64 - 1.) * 32.;
+                    let x = (200. - offset * sin).round() as usize;
+                    let y = (180. + offset * cos).round() as usize;
+                    assert_eq!(mask[y * 400 + x], if count == 3 { 255 } else { 0 });
+                }
+                for (rgb, &value) in canvas.rgb.chunks_exact(3).zip(&mask) {
+                    if rgb[0] > 80 {
+                        assert_eq!(value, 0, "light pixels and inter-strip gaps stay untouched");
+                    }
+                }
+                assert_eq!(mask[400 * 400 + 40], 0, "drawing");
+            }
         }
     }
 

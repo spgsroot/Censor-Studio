@@ -1,0 +1,35 @@
+Portable ONNX components
+
+ONNX Runtime: 1.32.0 GPU (Windows/Linux x64), 1.23.2 (macOS arm64)
+Copyright (c) Microsoft Corporation. All rights reserved.
+https://pypi.org/project/onnxruntime-gpu/1.32.0/
+https://pypi.org/project/onnxruntime/1.23.2/
+License: MIT; LICENSE and ThirdPartyNotices.txt are under licenses/onnxruntime/.
+NVIDIA runtime libraries are separately licensed; see licenses/CUDA-NOTICE.txt
+in Windows and Linux packages.
+
+LaMa Manga (FP32), modified ONNX model
+Weights: https://huggingface.co/mayocream/lama-manga/tree/f91c85b26913b3e83f9877867b4c336da3675238
+SHA-256: a790515e9da839b8d89af7d565ceb110d908b7d6fbdb991f2acb2ec7d9b08bdb
+License: see licenses/LaMa-Manga-MIT.txt.
+Censor Studio replaced the learned parameters of the graph below with LaMa Manga
+weights, folding batch normalization into convolutions for the exported graph.
+Result SHA-256: b0de147699a8df6b760499e2eaee40bd5cabf48ea418c227df08edc47bc82852
+
+Graph template: LaMa ONNX (FP32), exported and distributed by Carve
+Project: https://huggingface.co/Carve/LaMa-ONNX
+Revision: c3c0c9e468934d62e79c329e35d82dd09ff8c444
+Source: https://huggingface.co/Carve/LaMa-ONNX/resolve/c3c0c9e468934d62e79c329e35d82dd09ff8c444/lama_fp32.onnx
+SHA-256: 1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6
+Size: 208044816 bytes
+License: Apache License 2.0; see licenses/LaMa-Apache-2.0.txt.
+Original LaMa work: https://github.com/advimman/lama
+Resolution-robust Large Mask Inpainting with Fourier Convolutions (WACV 2022),
+Roman Suvorov, Elizaveta Logacheva, Anton Mashikhin, Anastasia Remizova,
+Arseniy Ashukha, Aleksei Silvestrov, Naejin Kong, Harshith Goka,
+Kiwoong Park, and Victor Lempitsky.
+
+Detector model weights are not part of public packages and are not downloaded.
+The explicit --local-detector flag is for private local packaging only;
+those archives use a -local suffix and are refused in CI. Inclusion grants
+no redistribution rights to the user-provided detector.

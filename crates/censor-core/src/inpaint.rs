@@ -1,3 +1,5 @@
+mod restoration;
+
 use std::{
     collections::VecDeque,
     io::Cursor,
@@ -214,6 +216,8 @@ where
     }
     let window_count = windows.len();
     let mut warnings = Vec::new();
+    let mut onnx_provider = None;
+    let (mut retried_windows, mut selected_retries, mut texture_windows) = (0, 0, 0);
 
     for (window_index, window) in windows.iter().enumerate() {
         if let Some(progress) = &progress {
@@ -246,7 +250,23 @@ where
             full_width: width,
             full_height: height,
         };
-        let drawn = match run_backend(&job, &own).await {
+        // Validated exact texture needs neither a model nor a claimed execution provider.
+        let texture = if config.qwen.backend.trim().eq_ignore_ascii_case("lama")
+            && protected.is_none()
+            && own == cut
+            && own.iter().all(|&a| a == 0 || a == 255)
+        {
+            restoration::repeat(&crop, &own, restoration::bounds(&own))
+        } else {
+            None
+        };
+        let exact_texture = texture.is_some();
+        let drawn = match if let Some(texture) = texture {
+            texture_windows += 1;
+            Ok(texture)
+        } else {
+            run_backend(&job, &own, &mut onnx_provider).await
+        } {
             Ok(drawn) => drawn,
             Err(error) => {
                 return Err(anyhow!(
@@ -268,7 +288,7 @@ where
         let kept = drawn.enumerate_pixels().all(|(cx, cy, pixel)| {
             cut.get_pixel(cx, cy)[0] != 0 || crop.get_pixel(cx, cy) == pixel
         });
-        let redrawn = if kept {
+        let mut redrawn = if kept {
             drawn
         } else {
             tone::matched(&crop, &align::aligned(&crop, &drawn, &cut), &cut)
@@ -281,8 +301,40 @@ where
                 a[0] = 0;
             }
         }
-        if let Some(protected) = protected {
-            feather_manual(&mut alpha, &crop, &cut, &protected);
+        if let Some(protected) = &protected {
+            feather_manual(&mut alpha, &crop, &cut, protected);
+        }
+        if onnx_provider.is_some() && !exact_texture {
+            let bounds = restoration::bounds(&alpha);
+            let mosaic = regions.iter().any(|r| r.kind == RegionKind::Mosaic && window.region_ids.contains(&r.id));
+            let exact = alpha == cut && alpha.iter().all(|&a| a == 0 || a == 255);
+            let assess = |candidate: &mut RgbImage| {
+                if mosaic {
+                    restoration::mosaic(&crop, &alpha, bounds, candidate);
+                }
+                // Score exactly the assigned coverage, not adjacent windows or a hard-edged preview.
+                if exact {
+                    crate::artifact_detector::inspect(&crop, candidate, &alpha)
+                } else {
+                    let mut blended = crop.clone();
+                    composite(&mut blended, (0, 0), &crop, &alpha, candidate);
+                    crate::artifact_detector::inspect(&crop, &blended, &alpha)
+                }
+            };
+            let first = assess(&mut redrawn)?;
+            if restoration::retry(&first) {
+                retried_windows += 1;
+                match crate::onnx::inpaint(&crop, &cut, &config.detection.device, true).await {
+                    Ok((mut alternative, active)) => {
+                        onnx_provider = Some(active);
+                        if restoration::better(&first, &assess(&mut alternative)?) {
+                            redrawn = alternative;
+                            selected_retries += 1;
+                        }
+                    }
+                    Err(error) => warnings.push(format!("LaMa retry failed for window {}: {error:#}; kept first result", window_index + 1)),
+                }
+            }
         }
         composite(&mut base_rgb, (bbox.x, bbox.y), &crop, &alpha, &redrawn);
     }
@@ -297,6 +349,9 @@ where
         DynamicImage::ImageRgb8(base_rgb)
     };
 
+    if onnx_provider == Some("cpu") && config.detection.device.trim().to_ascii_lowercase().starts_with("cuda") {
+        warnings.push(tr!("CUDA unavailable. LaMa Manga ran on CPU.", "CUDA недоступна. LaMa Manga выполнена на CPU.").into());
+    }
     let report = InpaintReport {
         media_id: media_id.to_string(),
         version_id: None,
@@ -305,6 +360,10 @@ where
         windows: windows.len(),
         regions: active_count,
         backend: config.qwen.backend.clone(),
+        onnx_provider: onnx_provider.map(str::to_owned),
+        retried_windows,
+        selected_retries,
+        texture_windows,
         duration_ms: started.elapsed().as_millis(),
         warnings,
     };
@@ -433,16 +492,21 @@ pub fn composite(
     }
 }
 
-async fn run_backend(job: &WindowJob<'_>, own_mask: &GrayImage) -> Result<RgbImage> {
+async fn run_backend(job: &WindowJob<'_>, own_mask: &GrayImage, provider: &mut Option<&'static str>) -> Result<RgbImage> {
     match job.config.qwen.backend.trim().to_ascii_lowercase().as_str() {
         "" | "fill" | "preview" => Ok(fill_backend(job.crop, job.mask)),
+        "lama" => {
+            let (drawn, active) = crate::onnx::inpaint(job.crop, job.mask, &job.config.detection.device, false).await?;
+            *provider = Some(active);
+            Ok(drawn)
+        }
         "native" | "qwen" | "qwen-native" | "qwen_native" | "sd" | "diffusion" => {
             native_backend(job).await
         }
         "comfyui" | "comfy" => comfyui_backend(job, own_mask).await,
         "command" | "cmd" | "script" => command_backend(job, own_mask).await,
         other => bail!(
-            "unknown Qwen backend {other:?}; expected native, fill, comfyui or command"
+            "unknown Inpaint backend {other:?}; expected lama, native, fill, comfyui or command"
         ),
     }
 }
@@ -976,7 +1040,7 @@ pub fn save_output(config: &AppConfig, image: &DynamicImage, path: &Path) -> Res
     std::fs::rename(staged, path).with_context(|| format!("failed to replace {}", path.display()))
 }
 
-fn encode_output(config: &AppConfig, image: &DynamicImage, path: &Path) -> Result<()> {
+pub(crate) fn encode_output(config: &AppConfig, image: &DynamicImage, path: &Path) -> Result<()> {
     let ext = path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -1108,6 +1172,31 @@ pub struct RegionSettingsPatch {
 mod tests {
     use super::*;
     use crate::types::{AppConfig, BBox, Region, RegionKind, Window};
+
+    #[tokio::test]
+    async fn exact_texture_needs_no_model_and_keeps_context() {
+        let reference = RgbImage::from_fn(96, 96, |x, y| Rgb([((x + y) % 5 * 40) as u8; 3]));
+        let mask = GrayImage::from_fn(96, 96, |x, y| {
+            Luma([if (32..64).contains(&x) && (32..64).contains(&y) { 255 } else { 0 }])
+        });
+        let source = RgbImage::from_fn(96, 96, |x, y| {
+            if mask[(x, y)][0] > 0 { Rgb([0; 3]) } else { reference[(x, y)] }
+        });
+        let region = Region::new(RegionKind::BlackBar, BBox { x: 32, y: 32, width: 32, height: 32 });
+        let mut config = AppConfig::default();
+        config.qwen.backend = "lama".into();
+        config.qwen.window_context = 32;
+        // An inference attempt would fail rather than depend on installed model/runtime files.
+        config.detection.device = "invalid".into();
+        let (output, report) = inpaint_media(
+            &config, "texture", Path::new("texture.png"), &DynamicImage::ImageRgb8(source),
+            &mask, &[region], None::<fn(usize, usize, &Window)>,
+        ).await.unwrap();
+        assert_eq!(output.to_rgb8(), reference);
+        assert_eq!(report.onnx_provider, None);
+        assert_eq!((report.texture_windows, report.retried_windows), (1, 0));
+        assert!(report.warnings.is_empty());
+    }
 
     #[test]
     fn saving_replaces_only_the_output_entry() {

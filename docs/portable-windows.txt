@@ -2,9 +2,11 @@ Censor Studio — Quick start (Windows 10/11 x64)
 
 1. Extract the entire ZIP and run censor-studio.exe. Select Русский on the
    tab bar for Russian, or English to switch back. The choice is remembered.
-2. Detection only: open Media. For local generation, choose Inpaint model →
-   Download and select. Allow 12.01 GB on NTFS and use an NVIDIA GPU with a
-   CUDA 13-compatible driver. Weights and Torch are not included.
+2. Open Media. LaMa Manga runs offline, without prompts. Keep models/ and
+   runtime/ beside the app. Auto tries NVIDIA CUDA first, then CPU.
+   Models → Download and select installs optional
+   Qwen (12.01 GB, NTFS, NVIDIA CUDA 13; research and evaluation only
+   unless separately licensed). Public archives do not include Er0mangaSeg.
 3. Files… or Folder… → Detect → Overlay → Inpaint → Result. Check the mask
    before generation. Manual drafts start disabled. Keep gaps between strips
    unmasked. Check the destination: auto writes <name>_decensored beside the
@@ -25,11 +27,13 @@ Censor Studio — быстрый старт (Windows 10/11 x64)
 Нажмите «Русский» справа от вкладок. Скриншоты и настройка Pi — в README.ru.md.
 
 1. Распакуйте весь архив, а не только EXE. Запустите censor-studio.exe.
-2. На вкладке «Модель Inpaint» нажмите «Скачать и выбрать».
-   По умолчанию выбран Qwen-Image 2.1 Omni Q4_K_M. Понадобится до 12,01 ГБ
-   на диске NTFS и доступ к huggingface.co. Папку можно сменить до загрузки.
-   Для нативного Inpaint в этой сборке нужна NVIDIA с драйвером для CUDA 13.
-3. После проверки файлов откроется «Медиа». Нажмите «Файлы…» или «Папка…»,
+2. LaMa Manga работает без интернета и промптов. В режиме auto сначала
+   используется NVIDIA CUDA, при недоступности — CPU. Оставьте папки models
+   и runtime рядом с EXE. Для перехода с Qwen: «Модели» → «Выбрать LaMa».
+   Для установки Qwen: «Модели» → «Скачать и выбрать». Нужны до 12,01 ГБ
+   на NTFS, доступ к huggingface.co и NVIDIA с драйвером CUDA 13.
+   Без отдельной лицензии Qwen доступна только для исследований и оценки.
+3. В «Медиа» нажмите «Файлы…» или «Папка…»,
    запустите детекцию и проверьте области. Ручные черновики выключены.
    Не закрывайте маской промежутки между полосами. Проверьте папку вывода
    и нажмите Inpaint. Формат auto — WebP без потерь для WebP, иначе PNG.
@@ -53,8 +57,8 @@ LoRA, VAE, языковой энкодер и vision-проектор не ну�
 Модели по умолчанию: %LOCALAPPDATA%\censor-studio\models\qwen-2.1
 Настройки: %APPDATA%\censor-studio\config.json
 
-Для детекции модель Inpaint не нужна. В этой сборке без внешнего Torch
-доступна детекция на эвристиках. Приложение не включает веса моделей.
+Встроенный детектор работает без Torch. Веса Er0mangaSeg в публичный архив
+не входят. Для подключения совместимой модели: «Модели» → «Выбрать детектор ONNX…».
 
 Компоненты сборки: stable-diffusion.cpp (Koharu master-1236-da52b0f),
 NVIDIA cuBLAS 13.0.0.19, Microsoft Visual C++ x64 Runtime.

@@ -42,11 +42,9 @@ const MAX_THICKNESS_RATIO: f64 = 1.5;
 const MIN_WIDTH_OVERLAP: f64 = 0.6;
 const MAX_WIDTH_RATIO: f64 = 2.5;
 const MAX_CENTER_OFFSET: f64 = 0.12;
-const MIN_SEPARATION: f64 = 1.0;
+const MIN_SEPARATION: f64 = 1.5;
 const MAX_SEPARATION: f64 = 12.0;
 const MIN_STACK_BARS: usize = 3;
-/// Mask growth around each detected bar, in reference pixels.
-const GROW: f64 = 4.0;
 
 #[derive(Debug, Clone, Copy)]
 struct Bar {
@@ -98,7 +96,6 @@ pub(super) fn dark_bar_mask(image: &RgbImage) -> GrayImage {
     if bars.is_empty() {
         return mask;
     }
-    let grow = (GROW * scale).round().clamp(1.0, 64.0) as usize;
     let page_width = width as usize;
     let raw: &mut [u8] = &mut mask;
     for bar in bars {
@@ -110,14 +107,16 @@ pub(super) fn dark_bar_mask(image: &RgbImage) -> GrayImage {
                 raw[row * page_width + x..row * page_width + (x + factor).min(page_width)].fill(255);
             }
         }
-        let top = bar.top.saturating_sub(grow) * factor;
-        let bottom = ((bar.bottom + grow) * factor).min(height as usize);
-        let left = bar.left.saturating_sub(grow) * factor;
-        let right = ((bar.right + grow) * factor).min(width as usize);
-        for y in top..bottom {
-            let row = y * page_width;
-            for x in left..right {
-                raw[row + x] = 255;
+        let (mean, count) = (bar.top..bar.bottom).fold((0., 0usize), |(sum, n), y| {
+            let row = &luma[y * small_width + bar.left..y * small_width + bar.right];
+            (sum + row.iter().sum::<f32>(), n + row.len())
+        });
+        let opaque = mean <= 40. * count as f32;
+        for y in bar.top * factor..(bar.bottom * factor).min(height as usize) {
+            for x in bar.left * factor..(bar.right * factor).min(width as usize) {
+                if !opaque || luma[y / factor * small_width + x / factor] <= 80. {
+                    raw[y * page_width + x] = 255;
+                }
             }
         }
     }
@@ -266,12 +265,38 @@ fn bar_uniform_enough(
     left: usize,
     right: usize,
     band: usize,
+    support: usize,
 ) -> bool {
-    let (_, inside_var) = rect_stats(prefix, squares, width, left, right, top, bottom);
-    let (_, above_var) =
+    let (inside_mean, inside_var) = rect_stats(prefix, squares, width, left, right, top, bottom);
+    // Fine ink on paper can match both edges in alternating columns. A
+    // high-variance interior needs continuous support across most of the band.
+    if support * 3 < (right - left) * 2 && inside_var > 48. * 48. {
+        return false;
+    }
+    let (above_mean, above_var) =
         rect_stats(prefix, squares, width, left, right, top.saturating_sub(band), top);
-    let (_, below_var) =
+    let (below_mean, below_var) =
         rect_stats(prefix, squares, width, left, right, bottom, bottom + band);
+    if inside_mean <= 40. {
+        // Flat opaque rules on white paper need artwork support, not just alignment.
+        if above_mean >= 237. && below_mean >= 237. {
+            return false;
+        }
+        // An oval/brush stroke has a short flat crest, but much longer centre ink.
+        let middle = (top + bottom) / 2;
+        let mut ink_left = left;
+        let mut ink_right = right;
+        while ink_left > 0 && mean_rows(prefix, width, ink_left - 1, middle, middle + 1) <= 64. {
+            ink_left -= 1;
+        }
+        while ink_right < width && mean_rows(prefix, width, ink_right, middle, middle + 1) <= 64. {
+            ink_right += 1;
+        }
+        let span = (right - left) as f64;
+        if (ink_right - ink_left) as f64 > span + (0.05 * span).max(3.) {
+            return false;
+        }
+    }
     let outside_std = ((above_var + below_var) * 0.5).sqrt();
     let inside_std = inside_var.sqrt();
     inside_std <= outside_std * 1.15 + 3.0
@@ -382,22 +407,51 @@ fn find_bars(luma: &[f32], width: usize, height: usize, scale: f64) -> Vec<Bar> 
                     && count * 2 >= thickness * 3
                     && count as f64 / span as f64 >= MIN_FILL
                     && bar_uniform_enough(
-                        &prefix, &squares, width, top, bottom, start, end, band,
+                        &prefix, &squares, width, top, bottom, start, end, band, count,
                     )
                 {
-                    candidates.push(Bar {
+                    let bar = Bar {
                         top,
                         bottom,
                         left: start,
                         right: end,
                         count,
                         width: span,
-                    });
+                    };
+                    if !inside_frame(luma, width, height, bar) {
+                        candidates.push(bar);
+                    }
                 }
             }
         }
     }
     suppress_overlap(candidates)
+}
+
+// Frame rules share the same two straight side strokes and reconnect farther
+// up/down. Separate strips and sloping closing caps do not have those sides.
+fn inside_frame(luma: &[f32], width: usize, height: usize, bar: Bar) -> bool {
+    if bar.left == 0 || bar.right >= width {
+        return false;
+    }
+    for down in [false, true] {
+        for step in 0..height {
+            let y = if down {
+                bar.bottom.checked_add(step).filter(|&y| y < height)
+            } else {
+                bar.top.checked_sub(step + 1)
+            };
+            let Some(y) = y else { break };
+            let row = &luma[y * width..(y + 1) * width];
+            if row[bar.left - 1] > 64. || row[bar.right] > 64. {
+                break;
+            }
+            if step >= 2 * bar.thickness() && row[bar.left..bar.right].iter().all(|&v| v <= 64.) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn suppress_overlap(mut candidates: Vec<Bar>) -> Vec<Bar> {
@@ -446,6 +500,7 @@ fn compatible(a: &Bar, b: &Bar, scale: f64) -> bool {
     }
     let separation = (a.center_y() - b.center_y()).abs();
     let average = (ta + tb) * 0.5;
+    // Adjacent bands inside a caption box or window frame are not separate strokes.
     separation >= MIN_SEPARATION * average && separation <= MAX_SEPARATION * average
 }
 
@@ -469,7 +524,21 @@ fn select_stack(candidates: &[Bar], scale: f64) -> Vec<Bar> {
                 }
             }
         }
-        if component.len() >= MIN_STACK_BARS {
+        // Two groups of adjacent caption bands can be mutually linked across
+        // a gutter without any three distinct rows forming a stack.
+        if component.len() >= MIN_STACK_BARS && component.iter().any(|&i| {
+            let middle = &candidates[i];
+            let mut above = false;
+            let mut below = false;
+            for &j in &component {
+                let other = &candidates[j];
+                if compatible(middle, other, scale) {
+                    above |= other.bottom <= middle.top;
+                    below |= other.top >= middle.bottom;
+                }
+            }
+            above && below
+        }) {
             for index in component {
                 result.push(candidates[index]);
             }
@@ -494,6 +563,22 @@ mod tests {
     }
 
     #[test]
+    fn alternating_ink_on_textured_paper_does_not_make_translucent_bars() {
+        let mut image = RgbImage::from_pixel(240, 320, image::Rgb([240; 3]));
+        for y in [70, 95, 120] {
+            for x in 40..200 {
+                let inside = if x % 5 < 3 { 48 } else { 210 };
+                let outside = if x % 5 < 3 { 240 } else { 16 };
+                for row in y - 1..=y + 6 {
+                    let shade = if row < y || row == y + 6 { outside } else { inside };
+                    image.put_pixel(x, row, image::Rgb([shade; 3]));
+                }
+            }
+        }
+        assert!(dark_bar_mask(&image).as_raw().iter().all(|&v| v == 0));
+    }
+
+    #[test]
     fn connected_sloping_arms_close_below_a_bar_without_filling_the_gap() {
         let bar = Bar { top: 30, bottom: 40, left: 40, right: 160, width: 120, count: 120 };
         let mut luma = vec![220.0; 200 * 100];
@@ -506,6 +591,7 @@ mod tests {
                 luma[y * 200 + x - 8..y * 200 + x + 8].fill(0.0);
             }
         }
+        assert!(!inside_frame(&luma, 200, 100, bar));
         let cap = lower_cap(&luma, 200, bar);
         assert!(cap.contains(&(69 * 200 + 100)));
         assert!(cap.contains(&(50 * 200 + 62)));
@@ -538,6 +624,14 @@ mod tests {
     }
 
     #[test]
+    fn contiguous_bands_do_not_turn_a_caption_into_a_stack() {
+        let bars = [40, 58, 148, 166].map(|top| Bar {
+            top, bottom: top + 16, left: 20, right: 180, width: 160, count: 160,
+        });
+        assert!(select_stack(&bars, 1.0).is_empty());
+    }
+
+    #[test]
     fn unrelated_wide_rule_cannot_bridge_two_short_bars() {
         let bar = |top, width| Bar {
             top, bottom: top + 16, left: 300 - width / 2, right: 300 + width / 2,
@@ -567,6 +661,62 @@ mod tests {
         }
         assert_eq!(mask.get_pixel(40, 40).0[0], 0);
         assert_eq!(mask.get_pixel(200, 170).0[0], 0);
+    }
+
+    #[test]
+    fn stacked_closed_frames_are_not_separate_opaque_bars() {
+        let mut page = RgbImage::from_pixel(400, 620, image::Rgb([235; 3]));
+        for top in [100, 200, 300] {
+            for y in top..top + 46 {
+                for x in 100..301 {
+                    if y < top + 6 || y >= top + 40 || x < 106 || x >= 295 {
+                        page.put_pixel(x, y, image::Rgb([0; 3]));
+                    }
+                }
+            }
+        }
+        assert!(dark_bar_mask(&page).as_raw().iter().all(|&v| v == 0));
+
+        let mut strips = RgbImage::from_pixel(400, 620, image::Rgb([235; 3]));
+        for top in [100, 140, 200] {
+            for y in top..top + 6 {
+                for x in 106..295 {
+                    strips.put_pixel(x, y, image::Rgb([0; 3]));
+                }
+            }
+        }
+        let mask = dark_bar_mask(&strips);
+        for (pixel, &masked) in strips.pixels().zip(mask.as_raw()) {
+            assert_eq!(masked != 0, pixel.0 == [0; 3]);
+        }
+    }
+
+    #[test]
+    fn tapered_opaque_brush_strokes_are_not_a_stack() {
+        let mut page = RgbImage::from_pixel(400, 620, image::Rgb([235; 3]));
+        for cy in [130, 180, 230] {
+            for x in 154..247 {
+                let dx = (f64::from(x) - 200.) / 46.;
+                let half = (5. * (1. - dx * dx).max(0.).sqrt()).round() as u32;
+                for y in cy - half..=cy + half {
+                    page.put_pixel(x, y, image::Rgb([0; 3]));
+                }
+            }
+        }
+        assert!(dark_bar_mask(&page).as_raw().iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn opaque_rules_on_white_paper_are_not_a_stack() {
+        let mut page = RgbImage::from_pixel(400, 620, image::Rgb([255; 3]));
+        for top in [410, 431, 452] {
+            for y in top..top + 8 {
+                for x in 50..108 {
+                    page.put_pixel(x, y, image::Rgb([0; 3]));
+                }
+            }
+        }
+        assert!(dark_bar_mask(&page).as_raw().iter().all(|&v| v == 0));
     }
 
     #[test]

@@ -13,6 +13,7 @@ pub(crate) struct Check {
     pub manual_pixels: u32,
     pub blocked_at: Option<BBox>,
     pub reason: Option<&'static str>,
+    pub overlapping_region_ids: Vec<String>,
 }
 
 impl Check {
@@ -49,12 +50,13 @@ pub(crate) fn check(regions: &[Region], shared: &GrayImage, image: &RgbImage) ->
         manual_pixels: 0,
         blocked_at: None,
         reason: None,
+        overlapping_region_ids: Vec::new(),
     };
     if shapes.is_empty() {
         return Ok(check);
     }
     let mut union = GrayImage::new(image.width(), image.height());
-    for r in shapes {
+    for r in &shapes {
         let shape = mask::region_mask(r, shared);
         for (out, &v) in union.iter_mut().zip(shape.iter()) {
             *out = (*out).max(v);
@@ -74,6 +76,12 @@ pub(crate) fn check(regions: &[Region], shared: &GrayImage, image: &RgbImage) ->
         if check.blocked_at.is_some() {
             check.reason = Some("manual_mask_covers_contrasting_detail");
         }
+    }
+    if let Some(b) = check.blocked_at {
+        check.overlapping_region_ids = shapes.iter().filter(|r| {
+            let a = r.bbox;
+            a.x < b.right() && a.right() > b.x && a.y < b.bottom() && a.bottom() > b.y
+        }).map(|r| r.id.clone()).collect();
     }
     Ok(check)
 }
@@ -165,7 +173,9 @@ mod tests {
         let flat = RgbImage::new(160, 100);
         let big = check(&[rect(0, 80)], &shared, &flat)?;
         assert_eq!(big.reason, Some("manual_mask_covers_half_page"));
-        let gap = check(&[rect(48, 18)], &shared, &image)?;
+        let fill = rect(48, 18);
+        let gap = check(&[rect(0, 4), fill.clone()], &shared, &image)?;
+        assert_eq!(gap.overlapping_region_ids, [fill.id]);
         assert_eq!(gap.reason, Some("manual_mask_covers_contrasting_detail"));
         for broad in [vec![rect(42, 30)], vec![rect(42, 15), rect(57, 15)]] {
             assert!(check(&broad, &shared, &image)?.require_safe().is_err());

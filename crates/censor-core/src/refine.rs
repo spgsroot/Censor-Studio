@@ -17,6 +17,16 @@ const MAX_PIXELS: u32 = 4 * 1024 * 1024;
 
 /// Coordinates are absolute; the input and returned boxes are half-open.
 pub fn suggest(original: &RgbImage, bbox: BBox) -> anyhow::Result<Vec<Suggestion>> {
+    Ok(preview(original, bbox)?.suggestions)
+}
+
+#[derive(Default, Serialize)]
+pub(crate) struct Preview {
+    pub suggestions: Vec<Suggestion>,
+    pub reason: Option<&'static str>,
+}
+
+pub(crate) fn preview(original: &RgbImage, bbox: BBox) -> anyhow::Result<Preview> {
     let (w, h) = (bbox.width, bbox.height);
     anyhow::ensure!(
         w > 0
@@ -33,6 +43,12 @@ pub fn suggest(original: &RgbImage, bbox: BBox) -> anyhow::Result<Vec<Suggestion
         "refinement bbox too large; select a smaller area"
     );
 
+    // A detector box may end exactly at the ink. Look for context outside it,
+    // but never propose ink that extends beyond the requested selection.
+    let selection = bbox;
+    let expanded = bbox.expand(3, original.width(), original.height());
+    let bbox = if expanded.area() <= MAX_PIXELS { expanded } else { bbox };
+    let (w, h) = (bbox.width, bbox.height);
     // One byte per pixel plus one reusable u32 flood queue. Zero means visited
     // or background. Keep opposite polarities separate even when adjacent.
     let mut labels = Vec::with_capacity(bbox.area() as usize);
@@ -50,6 +66,7 @@ pub fn suggest(original: &RgbImage, bbox: BBox) -> anyhow::Result<Vec<Suggestion
     }
     let mut queue = Vec::new();
     let mut results = Vec::new();
+    let mut reason = "no_solid_strip";
     for start in 0..bbox.area() {
         let label = labels[start as usize];
         if label == 0 {
@@ -64,7 +81,9 @@ pub fn suggest(original: &RgbImage, bbox: BBox) -> anyhow::Result<Vec<Suggestion
             let i = queue[head];
             head += 1;
             let (x, y) = (i % w, i / w);
-            clipped |= x == 0 || y == 0 || x + 1 == w || y + 1 == h;
+            clipped |= x == 0 || y == 0 || x + 1 == w || y + 1 == h
+                || bbox.x + x < selection.x || bbox.x + x >= selection.right()
+                || bbox.y + y < selection.y || bbox.y + y >= selection.bottom();
             for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
                 for nx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
                     let j = ny * w + nx;
@@ -75,20 +94,27 @@ pub fn suggest(original: &RgbImage, bbox: BBox) -> anyhow::Result<Vec<Suggestion
                 }
             }
         }
-        if !clipped && queue.len() >= 80 {
-            if let Some(strip) = fit(original, bbox, &queue, label == 1) {
-                results.push(strip);
-                // Repeated rows are more likely to be texture or typography.
-                if results.len() > 4 {
-                    return Ok(Vec::new());
-                }
+        if queue.len() < 80 {
+            continue;
+        }
+        if clipped {
+            if reason == "no_solid_strip" && queue.len() * 4 < labels.len() * 3 {
+                reason = "clipped_component";
             }
+            continue;
+        }
+        match fit(original, bbox, &queue, label == 1) {
+            Ok(strip) => results.push(strip),
+            Err(rejection) => reason = rejection,
+        }
+        if results.len() > 4 {
+            return Ok(Preview { reason: Some("repeated_pattern"), ..Preview::default() });
         }
     }
-    Ok(results)
+    Ok(Preview { reason: results.is_empty().then_some(reason), suggestions: results })
 }
 
-fn fit(image: &RgbImage, b: BBox, pixels: &[u32], dark: bool) -> Option<Suggestion> {
+fn fit(image: &RgbImage, b: BBox, pixels: &[u32], dark: bool) -> Result<Suggestion, &'static str> {
     let point = |i: u32| ((i % b.width) as f64, (i / b.width) as f64);
     let intensity = |x, y| {
         let [r, g, blue] = image.get_pixel(b.x + x, b.y + y).0;
@@ -112,7 +138,7 @@ fn fit(image: &RgbImage, b: BBox, pixels: &[u32], dark: bool) -> Option<Suggesti
         variance += (intensity(i % b.width, i / b.width) - mean).powi(2);
     }
     if variance > 64. * n {
-        return None;
+        return Err("uneven_fill");
     }
 
     // Principal axis of the component; project pixel centres onto both axes.
@@ -130,8 +156,11 @@ fn fit(image: &RgbImage, b: BBox, pixels: &[u32], dark: bool) -> Option<Suggesti
     let length = right - left + 1.;
     let width = bottom - top + 1.;
     let fill = n / (length * width);
-    if length < 24. || length < 4. * width || n / length < 3.8 || fill < 0.76 {
-        return None;
+    let compact = length < 4. * width;
+    if length < 20. || length < 2.8 * width || n / length < 3.8
+        || fill < if compact { 0.9 } else { 0.76 }
+    {
+        return Err("not_strip_geometry");
     }
 
     let unproject = |u: f64, v: f64| {
@@ -153,23 +182,25 @@ fn fit(image: &RgbImage, b: BBox, pixels: &[u32], dark: bool) -> Option<Suggesti
                 1 => unproject(u, bottom + 2.),
                 2 => unproject(left - 2., v),
                 _ => unproject(right + 2., v),
-            }?;
+            }.ok_or("insufficient_margin")?;
             let delta = intensity(x, y) - mean;
             if (if dark { delta } else { -delta }) >= 55. {
                 hits += 1;
             }
         }
         if hits < 13 {
-            return None;
+            return Err("weak_edge_contrast");
         }
     }
 
-    let pad = PADDING_PX.clamp(1., 2.);
+    // A wide, hard-edged strip already has enough interior. Padding it would
+    // explicitly include the high-contrast background in the write mask.
+    let pad = if width >= 10. { 0. } else { PADDING_PX };
     let (l, r, t, d) = (left - pad, right + pad, top - pad, bottom + pad);
     let mut polygon = Vec::with_capacity(4);
     let (mut x0, mut y0, mut x1, mut y1) = (b.right(), b.bottom(), b.x, b.y);
     for (u, v) in [(l, t), (r, t), (r, d), (l, d)] {
-        let (x, y) = unproject(u, v)?;
+        let (x, y) = unproject(u, v).ok_or("insufficient_margin")?;
         let (x, y) = (x + b.x, y + b.y);
         polygon.push([x, y]);
         x0 = x0.min(x);
@@ -177,7 +208,7 @@ fn fit(image: &RgbImage, b: BBox, pixels: &[u32], dark: bool) -> Option<Suggesti
         x1 = x1.max(x);
         y1 = y1.max(y);
     }
-    Some(Suggestion {
+    Ok(Suggestion {
         bbox: BBox {
             x: x0,
             y: y0,
@@ -253,6 +284,20 @@ mod tests {
                 height: 62
             }
         );
+    }
+
+    #[test]
+    fn tight_selection_uses_context_but_never_extrapolates_ink() {
+        let img = scene(|x, y| {
+            if (45..75).contains(&x) && (44..54).contains(&y) { 4 } else { 170 }
+        });
+        let bounds = BBox { x: 45, y: 44, width: 30, height: 10 };
+        let found = preview(&img, bounds).unwrap();
+        assert_eq!(found.suggestions[0].bbox, bounds);
+        assert_eq!(found.reason, None);
+        let clipped = preview(&img, BBox { width: 25, ..bounds }).unwrap();
+        assert!(clipped.suggestions.is_empty());
+        assert_eq!(clipped.reason, Some("clipped_component"));
     }
 
     #[test]

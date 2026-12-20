@@ -10,7 +10,8 @@ pub(super) struct Setup {
     selected: Option<PathBuf>,
     pack: Pack,
     active: Option<String>,
-    pub(super) runtime_found: bool,
+    runtime_found: bool,
+    lama_found: bool,
     pub(super) detector: &'static str,
     running: Option<tokio::task::AbortHandle>,
     progress: String,
@@ -33,6 +34,7 @@ impl Setup {
             pack,
             active: None,
             runtime_found: false,
+            lama_found: false,
             detector: "",
             running: None,
             progress: String::new(),
@@ -43,15 +45,19 @@ impl Setup {
 
     pub(super) fn refresh(&mut self, config: &AppConfig) {
         let d = &config.detection;
+        let ort = native::onnx_library().is_some();
+        self.lama_found = ort && native::lama_path().is_some();
         self.detector = if !d.enabled {
             tr!("Detection disabled", "Детекция отключена")
-        } else if d.use_model
-            && native::resolve_model_path(d.model_path.as_deref()).is_some()
-            && native::find_torch_runtime_dir().is_some()
-        {
-            tr!("Detection: Torch and model found", "Детекция: найдены Torch и модель")
+        } else if !d.use_model {
+            tr!("Built-in detection", "Встроенная детекция")
         } else {
-            tr!("Detection: heuristics without Torch", "Детекция: эвристики без Torch")
+            match native::resolve_model_path(d.model_path.as_deref()) {
+                Some(path) if native::is_onnx(&path) && ort => "Er0mangaSeg · ONNX",
+                Some(path) if !native::is_onnx(&path) && native::find_torch_runtime_dir().is_some() =>
+                    tr!("Er0mangaSeg · Torch", "Er0mangaSeg · Torch"),
+                _ => tr!("Built-in detection", "Встроенная детекция"),
+            }
         };
         let extra = config
             .qwen
@@ -66,7 +72,11 @@ impl Setup {
     }
 
     pub(super) fn needs_setup(&self, config: &AppConfig) -> bool {
-        is_native(&config.qwen) && (!self.runtime_found || self.active.is_none())
+        if config.qwen.backend.trim().eq_ignore_ascii_case("lama") {
+            !self.lama_found
+        } else {
+            is_native(&config.qwen) && (!self.runtime_found || self.active.is_none())
+        }
     }
 }
 
@@ -80,14 +90,11 @@ impl CensorApp {
 
     pub(super) fn check_inpaint(&mut self, cx: &mut Context<Self>) -> bool {
         let config = self.engine.config();
-        if !is_native(&config.qwen) {
-            return true;
-        }
         self.setup.refresh(&config);
         // Per-window overrides may provide their own files even when the global
         // model is missing. Do not block those jobs at the UI boundary.
         if self.setup.needs_setup(&config)
-            && !(self.setup.runtime_found
+            && !(is_native(&config.qwen) && self.setup.runtime_found
                 && self.engine.list_media().iter().any(|m| {
                     self.engine.get_media(&m.id).is_ok_and(|media| {
                         media.regions.iter().any(|r| !r.settings.extra.is_empty())
@@ -99,6 +106,68 @@ impl CensorApp {
             return false;
         }
         true
+    }
+
+    fn use_lama(&mut self, cx: &mut Context<Self>) {
+        let mut config = self.engine.config();
+        if self.model_form_changed(&config.qwen) {
+            self.status = tr!("Save your backend settings first.", "Сначала сохраните настройки бэкенда.").into();
+        } else {
+            config.qwen.backend = "lama".into();
+            match self.engine.set_config(config) {
+                Ok(saved) => {
+                    self.set_string("s_backend", saved.qwen.backend);
+                    self.status = tr!("LaMa selected. No download needed.", "Выбрана LaMa. Загрузка не нужна.").into();
+                    self.tab = Tab::Media;
+                }
+                Err(e) => self.status = tf!("Cannot select LaMa: {e:#}", "Не удалось выбрать LaMa: {e:#}"),
+            }
+        }
+        cx.notify();
+    }
+
+    fn choose_detector(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title(tr!("Select an Er0mangaSeg ONNX export", "Выберите экспорт Er0mangaSeg в ONNX"))
+            .add_filter("Er0mangaSeg", &["onnx"]).pick_file() else { return };
+        if !native::is_onnx(&path) || !self.begin_busy(|| tr!("Checking detector…", "Проверка детектора…"), cx) {
+            return;
+        }
+        let previous = self.get_string("s_model_path");
+        let task = runtime().spawn_blocking(move || {
+            censor_core::eromanga_seg::check_onnx(&path)?;
+            Ok::<_, anyhow::Error>(path)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
+            let _ = this.update(cx, |this, cx| {
+                this.busy = None;
+                let select = || -> Result<_> {
+                    let path = result?;
+                    let mut config = this.engine.config();
+                    let d = &mut config.detection;
+                    anyhow::ensure!(previous == this.get_string("s_model_path")
+                        && previous == d.model_path.as_deref().unwrap_or(Path::new("")).to_string_lossy()
+                        && d.use_model == this.get_bool("s_use_model") && d.enabled == this.get_bool("s_det_enabled"),
+                        "{}", tr!("Save your detector settings first.", "Сначала сохраните настройки детекции."));
+                    d.enabled = true;
+                    d.use_model = true;
+                    d.model_path = Some(path);
+                    this.engine.set_config(config)
+                };
+                match select() {
+                    Ok(saved) => {
+                        this.setup.refresh(&saved);
+                        this.set_string("s_model_path", saved.detection.model_path.unwrap().display().to_string());
+                        this.set_bool("s_use_model", true);
+                        this.set_bool("s_det_enabled", true);
+                        this.status = tr!("Er0mangaSeg passed a CPU test and is selected.", "Er0mangaSeg прошла проверку на CPU и выбрана.").into();
+                    }
+                    Err(e) => this.status = tf!("Detector unchanged: {e:#}", "Детектор не изменён: {e:#}"),
+                }
+                cx.notify();
+            });
+        }).detach();
     }
 
     fn choose_model(&mut self, cx: &mut Context<Self>) {
@@ -217,18 +286,50 @@ impl CensorApp {
     pub(super) fn setup_tab(&mut self, cx: &mut Context<Self>) -> Div {
         let setup = &self.setup;
         let missing = setup.pack.missing_bytes();
-        let qwen = self.engine.config().qwen;
-        #[cfg(unix)]
-        if !setup.runtime_found {
-            return div().p_4().text_sm().child(tr!(
-                "This build does not bundle native Qwen. Open Media for detection, or set Backend in Settings to comfyui, command or fill (preview).",
-                "Эта сборка не включает нативную библиотеку Qwen. Для детекции откройте «Медиа». В настройках можно выбрать бэкенд comfyui, command или fill (предпросмотр)."
-            ));
+        let config = self.engine.config();
+        let qwen = config.qwen;
+        let mut local = div().flex().flex_col().gap_2().p_4().rounded_md().bg(rgb(PANEL)).text_sm()
+            .child(div().text_lg().text_color(rgb(ACCENT)).child(tr!("Offline models", "Локальные модели")))
+            .child(div().flex().items_center().gap_3().flex_wrap()
+                .child(setup.detector)
+                .child(action_button(cx, "choose-onnx", tr!("Select ONNX detector…", "Выбрать детектор ONNX…"),
+                    |this, _, cx| this.choose_detector(cx))))
+            .child(tr!("Built-in detection finds bars and mosaics. Er0mangaSeg adds a second check for dark bars.",
+                "Встроенный детектор ищет полосы и мозаику. Er0mangaSeg дополнительно проверяет тёмные полосы."));
+        if setup.lama_found {
+            let mut row = div().flex().items_center().gap_3().flex_wrap()
+                .child(tr!("LaMa Manga · fills the mask without prompts", "LaMa Manga · заполняет маску без промптов"));
+            if qwen.backend.trim().eq_ignore_ascii_case("lama") {
+                row = row.child(div().text_color(rgb(ACCENT)).child(tr!("Selected", "Выбрана")));
+            } else if setup.running.is_none() && self.busy.is_none() {
+                row = row.child(action_button(cx, "use-lama", tr!("Use LaMa", "Выбрать LaMa"),
+                    |this, _, cx| this.use_lama(cx)));
+            }
+            let acceleration = if config.detection.device.trim().eq_ignore_ascii_case("cpu") {
+                tr!("CPU only", "Только CPU")
+            } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                "Apple Silicon · Core ML"
+            } else {
+                "NVIDIA · CUDA"
+            };
+            local = local.child(row).child(tf!("Device preference: {acceleration}. CPU fallback is automatic.",
+                "Приоритет: {acceleration}. Если ускорение недоступно, используется CPU."));
+        } else {
+            local = local.child(div().text_color(rgb(0xffbb77)).child(tr!(
+                "LaMa or ONNX Runtime is missing. Extract models/ and runtime/ beside the app, then refresh.",
+                "Нет LaMa или ONNX Runtime. Распакуйте models/ и runtime/ рядом с приложением и нажмите «Обновить».")));
         }
-        let mut card = div().flex().flex_col().gap_3().p_4().rounded_md().bg(rgb(PANEL)).text_sm()
+        let mut content = div().id("setup-scroll").size_full().overflow_y_scroll().p_4().child(local);
+        if cfg!(unix) && !setup.runtime_found {
+            return div().flex_1().min_h(px(0.)).child(content.child(div().p_4()
+                .child(tr!("For other models, configure ComfyUI or command in Settings.", "Для других моделей настройте ComfyUI или command в настройках."))
+                .child(action_button(cx, "refresh-local", tr!("Refresh", "Обновить"), |this, _, cx| this.show_setup(cx)))));
+        }
+        let mut card = div().flex().flex_col().gap_3().mt_3().p_4().rounded_md().bg(rgb(PANEL)).text_sm()
             .child(div().text_lg().text_color(rgb(ACCENT)).child(tr!("Inpaint model · Qwen-Image 2.1 Omni", "Модель Inpaint · Qwen-Image 2.1 Omni")))
             .child(tr!("Choose your own GGUF or keep the recommended Q4_K_M. Supporting files are selected automatically.", "Выберите свой GGUF или оставьте рекомендованный Q4_K_M. Вспомогательные файлы подберём автоматически."))
-            .child(tr!("The Windows CUDA build requires an NVIDIA GPU with a CUDA 13-compatible driver. Detection also works without Inpaint.", "Для Windows-сборки CUDA нужна видеокарта NVIDIA с драйвером для CUDA 13. Детекция работает и без Inpaint."));
+            .child(tr!("Optional. Requires an NVIDIA GPU and a CUDA 13 driver on Windows. Qwen Research License: research and evaluation only unless separately licensed.",
+                "Необязательно. Для Windows нужны видеокарта NVIDIA и драйвер CUDA 13. Лицензия Qwen разрешает только исследования и оценку без отдельного соглашения."));
         if !is_native(&qwen) {
             card = card.child(tf!(
                 "Currently using {}. Setup will switch Inpaint to native.",
@@ -329,14 +430,8 @@ impl CensorApp {
                 cx.notify();
             },
         ));
-        div().flex_1().min_h(px(0.)).child(
-            div()
-                .id("setup-scroll")
-                .size_full()
-                .overflow_y_scroll()
-                .p_4()
-                .child(card.child(actions)),
-        )
+        content = content.child(card.child(actions));
+        div().flex_1().min_h(px(0.)).child(content)
     }
 }
 
@@ -345,10 +440,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn onboarding_only_for_unconfigured_native_backend() {
+    fn onboarding_matches_selected_backend_and_required_files() {
         let mut config = AppConfig::default();
         config.qwen.comfyui_extra = serde_json::json!({"transformer":"missing-test-model.gguf"});
+        config.qwen.backend = "native".into();
         let mut setup = Setup::new(&config);
+        assert!(setup.needs_setup(&config));
+        config.qwen.backend = "lama".into();
+        setup.lama_found = true;
+        assert!(!setup.needs_setup(&config));
+        setup.lama_found = false;
         assert!(setup.needs_setup(&config));
         for backend in ["command", "comfyui", "fill"] {
             config.qwen.backend = backend.into();

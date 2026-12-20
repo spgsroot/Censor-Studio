@@ -41,6 +41,10 @@ The crop selects **what to display**, not which pixels to score. To inspect an a
 3. The inpaint report includes `artifact_score` from the saved file and `version_id` on successful backup. Check warnings. GUI **Check** / **Проверка** marks the suspected areas in a separate preview. The math score is the largest retained severity, not a probability. Up to 32 boxes indicate added boundary gradients, straight joins, texture/contour breaks, outside changes (mean channel difference >20), possible bars or persistent mosaic. `outside_changed_pixels` is not a bit-exact equality test.
 4. Check the original and the **saved output** at native size, especially joins, contours inside the edit, visible bars, anatomy and repeated details. Use the same mask for candidate comparisons where possible. Do not select or regenerate solely from the lowest score.
 
+LaMa mode can restore an exact repeating texture without inference (`texture_windows`). Samples on opposite sides must agree, including with every visible pixel between masked strokes. If every window qualifies, the CLI omits `onnx_provider`. For a regular mosaic it uses the tone of complete, flat cells to adjust the fill.
+
+A seam, possible residual or math score of at least 0.4 triggers one alternative (`retried_windows`). Windows with an aspect ratio of at least 1.5:1 use reflected padding to preserve proportions; others use a mirrored pass. Selection (`selected_retries`) requires a severity drop over 5%, no loss of boundary continuity, compatible sharpness, no outside changes and no newly detected residual where none was present. Without a continuity gain the required drop exceeds 20%. Only the chosen result is saved. This does not approve the result, run external backends twice or change existing versions during audit.
+
 ### If a defect is confirmed
 
 In normal or audit mode, report the location and leave the result untouched. With an explicit repair request:
@@ -53,7 +57,8 @@ In normal or audit mode, report the location and leave the result untouched. Wit
 ### Mask editing and residual checks
 
 - `get_regions` returns UUID `id` and `short_id` (`R01`, `R02`, …). Aliases belong to one page and one server process. Removal never renumbers the rest. Refresh after reconnect, reimport or restore. Truncated UUIDs are not aliases.
-- `refine_region {media_id,bbox}` is read-only. Include background on all sides. It fits principal axes to isolated uniform dark/white components, checks contrast along four sides and returns padded absolute polygons. Clipped, crowded (>4 candidates) or ambiguous inputs may yield no suggestions. Limit: 4,194,304 pixels. This is not a general segmentation model. GUI **Fit strip in box** fills the form only for a single suggestion; **Apply** saves it.
+- `refine_region {media_id,bbox}` is read-only. Include background on all sides. It checks all four edges and returns absolute polygons for isolated dark or white strips. Wide strips do not get an extra margin. If `suggestions` is empty, check `reason`: include the ends for `clipped_component`, select fewer strips for `repeated_pattern`, or review the crop if contrast or geometry is inconclusive. Limit: 4,194,304 pixels. GUI **Fit strip in box** fills the form only for a single suggestion; **Apply** saves it.
+- `compact:true` on `get_regions` and `update_regions_batch` omits prompts, settings and vertices. A batch returns only the edited rows; `total_count` and `enabled_count` describe the whole page. If another instance saved changes, reimport that source and review the current regions before rebuilding your edits.
 - `add_region` and `update_region` accept a polygon without bbox: width and height are max − min **+ 1**. Explicit boxes must contain every vertex. Empty `patch.polygon` restores the default shape. Use `kind:"manual"` for a new hand-drawn shape. Example `update_regions_batch` arguments (use the actual IDs and coordinates):
 
 ```json

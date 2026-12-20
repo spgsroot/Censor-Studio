@@ -1,0 +1,42 @@
+LaMa-Manga model weights
+
+Repository: https://huggingface.co/mayocream/lama-manga
+Revision: f91c85b26913b3e83f9877867b4c336da3675238
+File: lama-manga.safetensors
+SHA-256: a790515e9da839b8d89af7d565ceb110d908b7d6fbdb991f2acb2ec7d9b08bdb
+
+The pinned repository's README declares license: mit and states:
+"MIT, as declared by this model repository. Review the LaMa implementation
+and source checkpoint terms for downstream redistribution."
+The repository does not include a separate LICENSE or copyright notice.
+The MIT terms below reproduce the declared license, not a separately supplied
+upstream license file; no copyright ownership is inferred here.
+
+The repository identifies its source checkpoint as:
+https://github.com/Sanster/models/releases/download/AnimeMangaInpainting/anime-manga-big-lama.pt
+The SafeTensors conversion preserves original FP32 values and removes only
+the model.generator. wrapper prefix. Censor Studio replaces all learned
+parameters in the pinned Carve LaMa ONNX graph with these model weights,
+including re-folded batch normalization parameters. This is a modified model.
+The original LaMa architecture's Apache-2.0 terms remain included separately
+in LaMa-Apache-2.0.txt.
+
+MIT License
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

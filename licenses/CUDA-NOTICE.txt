@@ -1,0 +1,51 @@
+Portable CUDA 13 runtime components
+
+NVIDIA components retain their proprietary NVIDIA licenses, independently of
+Censor Studio's license. NVIDIA-CUDA.txt is the unmodified License.txt shipped
+with the CUDA toolkit component wheels listed below, including their third-party
+notices. NVIDIA-cuDNN-LICENSE.txt is the unmodified License.txt from the cuDNN
+wheel. Do not remove these notices or relicense the NVIDIA libraries as MIT,
+Apache, or any other open-source project license.
+
+Pinned components (official NVIDIA wheels on https://pypi.org/):
+  nvidia-cublas 13.0.0.19
+  nvidia-cuda-runtime 13.0.48
+  nvidia-cuda-nvrtc 13.0.88
+  nvidia-cufft 12.0.0.15
+  nvidia-curand 10.4.0.35
+  nvidia-nvjitlink 13.0.39
+  nvidia-cudnn-cu13 9.20.0.48
+
+Only native runtime libraries are included. No Python modules, development
+headers, alternate NVRTC implementations, cuSOLVER, cuSPARSE, GPU drivers, or
+system CUDA installations are distributed by this component list. ONNX Runtime
+1.32.0 has its own MIT license and third-party notices under licenses/onnxruntime/.
+
+Redistribution is subject to the supplied NVIDIA agreements, including their
+application-only distribution requirements, material additional application
+functionality, intellectual-property and export restrictions, and restrictions
+against subjecting the SDK to incompatible open-source terms. cuDNN is licensed
+for applications using NVIDIA GPUs. A separately downloaded companion is for
+Censor Studio, not a general-purpose CUDA SDK distribution.
+
+NVIDIA's current cuDNN Software License Agreement is published at:
+  https://docs.nvidia.com/deeplearning/cudnn/latest/reference/eula.html
+Its cuDNN Supplement section 2 states: "The following portions of the SDK are
+distributable under the Agreement: the runtime files .so and .dll."
+
+The official cuDNN 9.20.0.48 wheel also supplies an older January 28, 2020
+agreement whose Windows list still names cudnn64_7.dll. That original document
+is preserved unchanged for provenance, not to replace the current NVIDIA terms.
+Distributors must comply with the applicable complete agreement; this notice
+is not legal advice or an additional license grant.
+
+License snapshot SHA-256 values:
+  NVIDIA-CUDA.txt
+    ad6f5853fba0ca0d159d0f58d49ae49830c2f8c93f7a92648b9ce90adb4c6ccd
+  NVIDIA-cuDNN-LICENSE.txt
+    49cf79bdb35734b52fe6203013b3bd759f81e998cd32aa2c65c51db9a88c61d2
+
+Wheel download URLs, exact versions, sizes and SHA-256 values, plus Windows
+native DLL hashes taken from the official wheel RECORDs, are pinned in
+scripts/cuda_assets.py. NVIDIA components are not downloaded or installed at
+application startup; Python is only a build-time provisioning tool.

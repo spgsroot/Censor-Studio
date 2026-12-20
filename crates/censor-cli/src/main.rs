@@ -13,7 +13,7 @@ use tracing_subscriber::EnvFilter;
 #[command(
     name = "censor",
     version,
-    about = "Censor Studio CLI: censorship detection, Qwen-Image 2.1 inpainting and MCP server"
+    about = "Censor Studio CLI: detection, LaMa and Qwen inpainting, MCP server"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -52,7 +52,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Detect (optional) and inpaint image files and/or folders using Qwen-Image 2.1.
+    /// Detect (optional) and inpaint files or folders. LaMa runs offline without prompts.
     Inpaint {
         paths: Vec<PathBuf>,
         #[arg(long)]
@@ -62,7 +62,11 @@ enum Command {
         #[arg(long)]
         negative_prompt: Option<String>,
         #[arg(long)]
+        /// lama (LaMa Manga), native (Qwen), fill, comfyui or command.
         backend: Option<String>,
+        /// Device for LaMa Manga and detection: auto, cpu, cuda or cuda:N.
+        #[arg(long)]
+        device: Option<String>,
         #[arg(long)]
         comfyui_url: Option<String>,
         #[arg(long)]
@@ -223,6 +227,9 @@ async fn main() -> Result<()> {
             if no_model {
                 config.detection.use_model = false;
             } else if use_model {
+                if censor_core::runtime::resolve_model_path(config.detection.model_path.as_deref()).is_none() {
+                    bail!("No detector found. Supply --model with an Er0mangaSeg .onnx or .pt file, or omit --use-model for built-in detection.");
+                }
                 config.detection.use_model = true;
             }
             if no_mosaic {
@@ -254,6 +261,7 @@ async fn main() -> Result<()> {
             prompt,
             negative_prompt,
             backend,
+            device,
             comfyui_url,
             workflow,
             steps,
@@ -279,6 +287,9 @@ async fn main() -> Result<()> {
             }
             if let Some(value) = backend {
                 config.qwen.backend = value;
+            }
+            if let Some(value) = device {
+                config.detection.device = value;
             }
             if let Some(value) = comfyui_url {
                 config.qwen.comfyui_url = value;
@@ -351,10 +362,11 @@ async fn main() -> Result<()> {
                     if let Some(error) = report.get("error").and_then(Value::as_str) {
                         println!("{}: ERROR {error}", report_text(report, "path"));
                     } else {
-                        let path = report.get("path").and_then(Value::as_str).unwrap_or("?");
+                        let path = report_text(report, "output_path");
                         let windows = report.get("windows").and_then(Value::as_u64).unwrap_or(0);
                         let regions = report.get("regions").and_then(Value::as_u64).unwrap_or(0);
-                        println!("{path}: {windows} window(s), {regions} region(s)");
+                        let provider = report.get("onnx_provider").and_then(Value::as_str).unwrap_or_else(|| report_text(report, "backend"));
+                        println!("{path}: {windows} window(s), {regions} region(s) [{provider}]");
                     }
                 }
                 print_skipped(&scan.skipped);
@@ -574,6 +586,7 @@ fn detect_summary(media: &MediaFile, _json: bool) -> Value {
         "path": media.path,
         "width": media.width,
         "height": media.height,
+        "confidence_meaning": "mask support, not probability",
         "regions": media.regions.iter().map(|region| json!({
             "id": region.id,
             "kind": region.kind.as_str(),
@@ -601,7 +614,7 @@ fn print_detect_text(value: &Value) {
             let bbox = region.get("bbox").cloned().unwrap_or_default();
             let confidence = region.get("confidence").and_then(Value::as_f64).unwrap_or(0.0);
             println!(
-                "  {kind} {label} bbox=({},{},{},{}) conf={confidence:.2}",
+                "  {kind} {label} bbox=({},{},{},{}) mask_support={confidence:.2}",
                 bbox.get("x").and_then(Value::as_u64).unwrap_or(0),
                 bbox.get("y").and_then(Value::as_u64).unwrap_or(0),
                 bbox.get("width").and_then(Value::as_u64).unwrap_or(0),

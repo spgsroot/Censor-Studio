@@ -17,6 +17,7 @@ image.workspace = true
 imageproc.workspace = true
 koharu-torch = { path = "../../vendor/koharu-torch" }
 koharu-diffusion.workspace = true
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-23", "cuda", "coreml"] }
 rayon.workspace = true
 reqwest.workspace = true
 serde.workspace = true

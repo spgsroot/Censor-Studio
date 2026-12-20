@@ -1,43 +1,22 @@
 //! White-stroke censorship candidates for manga pages.
 //!
-//! Some releases hide anatomy with strokes painted in paper white instead of
-//! black bars or mosaic. The Er0mangaSeg checkpoint scores none of them, and a
-//! white stroke lying on white paper is invisible by construction. What stays
-//! observable is where a stroke interrupts ink: a straight, constant-width,
-//! pure-white band whose long edges end tone dots or line work. Natural white
-//! shapes with the same silhouette (hair gaps, speed-line gaps, panel gutters,
-//! lettering rows) are far more common than strokes, so one band proves
-//! nothing; a mask is reported only for a stack of such bands.
+//! Censor strokes painted in paper white hide anatomy without leaving a black
+//! bar or mosaic. Because a white band lying on white paper is invisible by
+//! construction, the detector looks for the visible footprint: thin white
+//! bands interrupting ink and tone, grouped into stacks of parallel strokes.
 //!
-//! This is Koharu's own heuristic and is not part of any ported network.
-//! Pixel sizes below are stated for a page whose longest side is
-//! [`REFERENCE_EXTENT`] and scale linearly with the page.
+//! Solid white strokes can be separated directly on the source lattice.
+//! For less distinct strokes the page is scanned at 36 directions. At each
+//! direction, a long thin rectangular opening isolates white bands. Bands are
+//! tested for constant thickness, straight edges, and ink immediately beside
+//! both edges. Bands found in several directions are merged into bars; bars
+//! with similar width, length, direction and spacing are grouped into stacks
+//! and scored by a small RandomForest model over the stack's measurements.
 //!
-//! 1. Large white regions (speech bubbles, paper margins, bright skin) are
-//!    located with a distance transform; bands near them are never strokes.
-//! 2. For [`ORIENTATIONS`] directions the page is rotated so the candidate
-//!    direction is horizontal, and the white mask is opened with a thin
-//!    rectangle. What survives and is not near a large region is a band: a
-//!    long, thin, straight run of white. Rotating once per direction keeps
-//!    every later measurement axis-aligned.
-//! 3. A band is kept as a strip only when
-//!    - it is not wider than a brush stroke and its long edges are straight,
-//!    - both long edges meet ink that is textured (broken, neither a
-//!      continuous outline nor empty paper), and
-//!    - the page around it carries ink, which separates strokes from the
-//!      white gaps between sparse speed lines.
-//! 4. A stroke lying between two directions yields strips in both, and a
-//!    stroke seen in one direction yields only one. Strips that cover the same
-//!    area are merged into a bar; strips that merely touch or cross are not.
-//! 5. Three or more bars that lie side by side, roughly parallel and a few
-//!    widths apart form a stack and are reported. Isolated bars, pairs, rows
-//!    packed closer than three widths (lettering) and bars far longer than a
-//!    stroke never are.
-//!
-//! A white stroke that is not part of a stack, one drawn entirely over paper,
-//! and one over tone that the source has resampled into flat grey are not
-//! detected. The mask is meant to be merged into the censor mask and refined
-//! by hand where it misses.
+//! Candidate-generation parameters are recall oriented. Three passes
+//! (aggressive, moderate, strict) cover thin/fragmented strokes as well as
+//! strokes on top of large white areas. The embedded classifier rejects most
+//! speed-line, hair, glove and lettering false positives.
 
 use std::collections::HashMap;
 
@@ -48,175 +27,526 @@ use imageproc::{
 };
 use rayon::prelude::*;
 
-/// Longest page side for which the pixel lengths below are stated.
+#[path = "white_bars_model.rs"]
+mod model;
+
 const REFERENCE_EXTENT: f64 = 1808.0;
-/// Pages smaller than this on a side (after downscaling) carry no stack.
 const MIN_EXTENT: usize = 48;
 
 /// Every channel of a paper pixel is at least this bright.
-const WHITE_LEVEL: u8 = 240;
-/// Luma below which a pixel counts as ink.
-const INK_LUMA: u32 = 190;
+const WHITE_LEVEL: u8 = 235;
+/// Mid-tone fills must not count as continuous ink beside a stroke.
+const INK_LUMA: u32 = 150;
 
-/// A white region whose inscribed circle reaches this radius is paper, not a
-/// stroke (strokes are at most [`MAX_THICKNESS`] wide).
-const LARGE_RADIUS: f64 = 18.0;
-/// Bands closer than this to a large region are its rim, not strokes.
-const LARGE_MARGIN: f64 = 6.0;
+/// Large white regions are excluded only in the moderate/strict passes.
+const LARGE_RADIUS: f64 = 15.0;
+const LARGE_MARGIN: f64 = 4.0;
 
-/// Directions tried, evenly spread over 180 degrees. The step bounds how far a
-/// stroke can sit from the nearest direction, and the rectangle below fits a
-/// thin stroke only up to that tilt.
-const ORIENTATIONS: usize = 24;
-const RECT_LENGTH: f64 = 48.0;
-const RECT_THICKNESS: f64 = 10.0;
-/// Shortest band, measured along its direction.
-const MIN_LENGTH: f64 = 56.0;
-/// Widest band: the median thickness along its length.
-const MAX_THICKNESS: f64 = 32.0;
-
-/// How far from a band's edge to look for the first ink pixel.
-const FLANK_REACH: f64 = 6.0;
-/// Rows sampled outward from that first ink pixel.
-const FLANK_DEPTH: f64 = 3.0;
-/// Longest unbroken stretch of ink along an edge, as a share of the band.
-/// Outlines and neighbouring panel borders run alongside a band for most of
-/// its length; tone and cut line work do not.
-const FLANK_MAX_RUN: f64 = 0.4;
-/// Share of sampled flank pixels that are ink, on each side.
-const FLANK_INK: std::ops::RangeInclusive<f64> = 0.15..=0.75;
-/// Ink/paper changes per column along an edge, at least.
-const FLANK_MIN_TRANSITIONS: f64 = 0.08;
-/// The page band from this distance to [`CONTEXT_TO`] beyond each edge must
-/// carry ink on average. Gaps between sparse speed lines are bordered by thin
-/// lines and surrounded by paper.
-const CONTEXT_FROM: f64 = 4.0;
-const CONTEXT_TO: f64 = 16.0;
-const MIN_CONTEXT_INK: f64 = 0.15;
-/// Largest 80th-percentile deviation of an edge from its best straight line.
-/// Hand-drawn gaps wander; a brushed stroke does not.
-const MAX_EDGE_DEVIATION: f64 = 3.0;
-
-/// Share of the smaller strip that another must cover to be the same bar.
-const MIN_OVERLAP: f64 = 0.5;
-/// Merged strips are bars when their equal-moment rectangle is within these
-/// bounds. The longest bar is a share of the page's longest side.
-const MIN_BAR_WIDTH: f64 = 8.0;
-const MAX_BAR_WIDTH: f64 = 30.0;
-const MIN_ELONGATION: f64 = 3.0;
-const MAX_BAR_LENGTH: f64 = 0.30;
-
-const MIN_STACK_BARS: usize = 3;
-/// Centre separation across the bars' axes, in bar widths. The lower bound
-/// rejects rows of lettering; the upper bound keeps stacks local.
-const MIN_SEPARATION: f64 = 3.0;
-const MAX_SEPARATION: f64 = 8.0;
-/// Centre offset along the axes as a share of the mean bar length.
-const MAX_OFFSET: f64 = 0.6;
-/// Strokes of one object fan out. The tolerated angle is the one at which
-/// two bars drift apart by [`DIVERGENCE`] widths over the shorter bar,
-/// clamped to these degrees.
-const MIN_ANGLE_TOLERANCE: f64 = 12.0;
-const MAX_ANGLE_TOLERANCE: f64 = 30.0;
-const DIVERGENCE: f64 = 3.5;
-const WIDTH_RATIO: std::ops::RangeInclusive<f64> = 0.5..=2.0;
-
-/// Growth of the reported mask, which covers the strokes' anti-aliased rim.
 const GROW: f64 = 2.0;
+
+/// Minimum classifier probability for accepting a stack.
+const MIN_PROBABILITY: f32 = 0.40;
 
 const WHITE: u8 = 1;
 const INK: u8 = 2;
 const LARGE: u8 = 4;
-/// Canvas pixels outside the page: paper that no stroke can be part of.
-const OUTSIDE: u8 = WHITE | LARGE;
+const BORDER: u8 = 8;
+const OUTSIDE: u8 = WHITE | LARGE | BORDER;
 
-/// Marks the strokes of every white-stroke stack on `image`.
-///
-/// The mask has the page's size and holds 255 on stroke pixels and 0
-/// elsewhere. It is empty when the page carries no stack.
+/// One complete candidate-generation pass.
+#[derive(Clone, Copy)]
+struct Config {
+    orientations: usize,
+    rect_length: f64,
+    rect_thickness: f64,
+    min_length: f64,
+    min_width: f64,
+    max_width: f64,
+    edge_deviation: f64,
+    thickness_range: f64,
+    close_dist: f64,
+    close_share: f64,
+    min_flank_ink: f64,
+    min_context_ink: f64,
+    exclude_large: bool,
+    max_angle: f64,
+    min_separation: f64,
+    max_separation: f64,
+    min_width_ratio: f64,
+    max_width_ratio: f64,
+    max_offset: f64,
+    min_stack: usize,
+    stack_min_avg_len: f64,
+    run_med_max: f64,
+}
+
+const PASSES: [Config; 3] = [
+    // Aggressive: catches thin/fragmented strokes, including strokes over
+    // large white areas (no large-region exclusion).
+    Config {
+        orientations: 36,
+        rect_length: 34.0,
+        rect_thickness: 5.0,
+        min_length: 25.0,
+        min_width: 4.0,
+        max_width: 50.0,
+        edge_deviation: 2.0,
+        thickness_range: 3.0,
+        close_dist: 4.0,
+        close_share: 0.72,
+        min_flank_ink: 0.06,
+        min_context_ink: 0.08,
+        exclude_large: false,
+        max_angle: 35.0,
+        min_separation: 0.8,
+        max_separation: 9.0,
+        min_width_ratio: 0.5,
+        max_width_ratio: 2.0,
+        max_offset: 0.55,
+        min_stack: 3,
+        stack_min_avg_len: 30.0,
+        run_med_max: 99.0,
+    },
+    // Moderate: excludes large white regions, still permissive on length and
+    // separation.
+    Config {
+        orientations: 36,
+        rect_length: 34.0,
+        rect_thickness: 5.0,
+        min_length: 35.0,
+        min_width: 5.0,
+        max_width: 45.0,
+        edge_deviation: 2.0,
+        thickness_range: 3.0,
+        close_dist: 4.0,
+        close_share: 0.72,
+        min_flank_ink: 0.06,
+        min_context_ink: 0.08,
+        exclude_large: true,
+        max_angle: 30.0,
+        min_separation: 1.0,
+        max_separation: 9.0,
+        min_width_ratio: 0.5,
+        max_width_ratio: 2.0,
+        max_offset: 0.55,
+        min_stack: 3,
+        stack_min_avg_len: 45.0,
+        run_med_max: 99.0,
+    },
+    // Strict: original tuned band constraints; catches a few compact stacks
+    // that the looser passes split apart.
+    Config {
+        orientations: 36,
+        rect_length: 34.0,
+        rect_thickness: 5.0,
+        min_length: 45.0,
+        min_width: 9.0,
+        max_width: 42.0,
+        edge_deviation: 2.0,
+        thickness_range: 3.0,
+        close_dist: 4.0,
+        close_share: 0.72,
+        min_flank_ink: 0.06,
+        min_context_ink: 0.08,
+        exclude_large: true,
+        max_angle: 14.0,
+        min_separation: 1.15,
+        max_separation: 9.0,
+        min_width_ratio: 0.5,
+        max_width_ratio: 2.0,
+        max_offset: 0.55,
+        min_stack: 3,
+        stack_min_avg_len: 72.0,
+        run_med_max: 2.6,
+    },
+];
+
+/// Marks the strokes of every accepted white-stroke stack on `image`.
 pub(super) fn white_bar_mask(image: &RgbImage) -> GrayImage {
     let (width, height) = image.dimensions();
     let mut mask = GrayImage::new(width, height);
     let longest = width.max(height) as f64;
     let factor = ((longest / REFERENCE_EXTENT).round() as usize).max(1);
 
-    let mut planes = Planes::new(image, factor);
-    if planes.width.min(planes.height) < MIN_EXTENT
-        || !planes.flags.contains(&WHITE)
-        || !planes.flags.contains(&INK)
+    let mut base = Planes::new(image, factor);
+    if base.width.min(base.height) < MIN_EXTENT
+        || !base.flags.contains(&WHITE)
+        || !base.flags.contains(&INK)
     {
         return mask;
     }
-    planes.mark_large_regions();
-    let limits = Limits::new(planes.scale);
-
-    // Limit concurrent rotated buffers on large pages even on many-core hosts.
-    // Canvas + candidates + optional u16 labels cost 4 bytes per rotated cell;
-    // the largest rotated area is at 45 degrees. Pixel lists are additional.
-    // A 1696 x 2400 scan fits 12 concurrent directions (two waves).
-    const BUFFER_BUDGET: usize = 400 * 1024 * 1024;
-    let side = planes.width + planes.height + 4;
-    let max_parallel = (BUFFER_BUDGET / (2 * side * side)).clamp(1, ORIENTATIONS);
-    let batch = ORIENTATIONS.div_ceil(ORIENTATIONS.div_ceil(max_parallel));
-    let mut strips = Vec::new();
-    for first in (0..ORIENTATIONS).step_by(batch) {
-        let chunk: Vec<_> = (first..(first + batch).min(ORIENTATIONS))
-            .into_par_iter()
-            .map(|index| {
-                directional_strips(&planes, 180.0 * index as f64 / ORIENTATIONS as f64, &limits)
-            })
-            .collect();
-        strips.extend(chunk.into_iter().flatten());
+    let white_index = WhiteIndex::new(&base);
+    let mut tolerant = base.clone();
+    // JPEG ringing can break the long rectangular opening. Three neighbours
+    // repair isolated dips without bridging the gap between parallel strokes.
+    let w = base.width;
+    for i in w..base.flags.len() - w {
+        if base.flags[i] & WHITE == 0
+            && base.luma[i] >= WHITE_LEVEL - 10
+            && i % w != 0 && i % w != w - 1
+            && [i - w, i + w, i - 1, i + 1].iter().filter(|&&j| base.flags[j] & WHITE != 0).count() >= 3
+        {
+            tolerant.flags[i] |= WHITE;
+        }
     }
-    let bars = select_bars(
-        merge_strips(&strips, planes.width * planes.height),
-        &planes,
-        &limits,
-    );
-    let stacks = find_stacks(&bars);
-    if stacks.is_empty() {
+    base.mark_large_regions();
+    let mut selected_pixels = Vec::new();
+    for config in PASSES {
+        let planes = if config.exclude_large { &base } else { &tolerant };
+        selected_pixels.extend(run_pass(planes, &white_index, &config));
+    }
+    drop(tolerant);
+    let mut tight = solid_stacks(&base, &white_index);
+    if factor > 1 {
+        // Downsampling can lose the outer source pixels of a tilted stroke.
+        selected_pixels.append(&mut tight);
+    } else if !tight.is_empty() {
+        // Don't grow a duplicate projection over a known one-pixel gap.
+        for &p in &tight {
+            mask.as_mut()[p as usize] = 255;
+        }
+        selected_pixels.retain(|&p| mask.as_raw()[p as usize] == 0);
+        if !selected_pixels.is_empty() {
+            for &p in &tight {
+                mask.as_mut()[p as usize] = 0;
+            }
+        }
+    }
+    if selected_pixels.is_empty() {
         return mask;
     }
 
     let page_width = width as usize;
     let raw: &mut [u8] = &mut mask;
-    for bar in stacks.iter().flatten().map(|&index| &bars[index]) {
-        for &pixel in &bar.pixels {
-            let (x, y) = (pixel as usize % planes.width, pixel as usize / planes.width);
-            for row in (y * factor)..((y + 1) * factor).min(height as usize) {
-                let start = row * page_width;
-                let end = ((x + 1) * factor).min(page_width);
-                raw[start + x * factor..start + end].fill(255);
-            }
+    for pixel in selected_pixels {
+        let (x, y) = (pixel as usize % base.width, pixel as usize / base.width);
+        for row in (y * factor)..((y + 1) * factor).min(height as usize) {
+            let start = row * page_width;
+            let end = ((x + 1) * factor).min(page_width);
+            raw[start + x * factor..start + end].fill(255);
         }
     }
     let grow = (GROW * longest / REFERENCE_EXTENT)
         .round()
         .clamp(1.0, 255.0) as u8;
-    dilate(&mask, Norm::LInf, grow)
+    let mut grown = grow_separate_strokes(&mask, grow);
+    for p in tight {
+        grown.as_mut()[p as usize] = 255;
+    }
+    grown
 }
 
-/// The page at the analysis resolution: one flag byte per pixel.
+// A saturated stroke can be visible even on paper above WHITE_LEVEL. Use
+// side connectivity: tilted neighbours can touch diagonally across a gap.
+fn solid_stacks(planes: &Planes, white_index: &WhiteIndex) -> Vec<u32> {
+    let (w, h) = (planes.width, planes.height);
+    let mut result = Vec::new();
+    if !planes.luma.contains(&255) {
+        return result;
+    }
+    let config = Config {
+        max_angle: 6.0,
+        min_width_ratio: 0.72,
+        max_width_ratio: 1.4,
+        max_offset: 0.35,
+        ..PASSES[0]
+    };
+    let mut cells = Vec::with_capacity(w * h);
+    let mut has_off_white = false;
+    for threshold in [255, WHITE_LEVEL] {
+        if threshold == WHITE_LEVEL && !has_off_white {
+            break;
+        }
+        cells.clear();
+        cells.extend(planes.luma.iter().zip(&planes.flags).map(|(&v, &f)| {
+            has_off_white |= v < 255 && f & WHITE != 0;
+            u8::from(v >= threshold && f & WHITE != 0)
+        }));
+        let mut bars = Vec::new();
+        let mut edges = Vec::new();
+        let mut supported = Vec::new();
+        each_component::<false>(&mut cells, w, h, |pixels| {
+            if !(100..=w.max(h) * 30).contains(&pixels.len()) {
+                return;
+            }
+            // JPEG may spread the paint tone, but must leave a saturated core.
+            if threshold != 255
+                && pixels.iter().filter(|&&p| planes.luma[p as usize] == 255).count() * 3 < pixels.len()
+            {
+                return;
+            }
+            let bar = measure_bar(pixels.to_vec(), planes, white_index);
+            if bar.length < config.min_length || bar.length > 0.55 * w.max(h) as f64
+                || bar.length < 3.0 * bar.width || !(3.0..=config.max_width).contains(&bar.width)
+                || bar.fill < 0.68 || bar.capr > 0.36
+            {
+                return;
+            }
+            let (mut ink, mut mid, mut edge) = (0, 0, 0);
+            let (mut lo, mut hi) = (255, 0);
+            for &pixel in pixels {
+                let p = pixel as usize;
+                let (x, y) = (p % w, p / w);
+                if x == 0 || y == 0 || x + 1 == w || y + 1 == h {
+                    edge += 1;
+                    continue;
+                }
+                for i in [p - w, p + w, p - 1, p + 1] {
+                    let tone = planes.luma[i];
+                    if tone < threshold {
+                        lo = lo.min(tone);
+                        hi = hi.max(tone);
+                        if planes.flags[i] & INK != 0 {
+                            ink += 1;
+                        } else {
+                            mid += 1;
+                        }
+                    }
+                }
+            }
+            // A clipped end can taper. A clipped long side gets no vote.
+            if mid < 4 || (edge == 0 && (bar.fill < 0.78 || bar.capr > 0.15)) {
+                return;
+            }
+            if edge as f64 >= 0.7 * bar.length {
+                edges.push(bar);
+            } else {
+                supported.push(ink >= 4 && hi.saturating_sub(lo) >= 40);
+                bars.push(bar);
+            }
+        });
+        for stack in find_stacks(&bars, &config) {
+            if stack.iter().filter(|&&i| supported[i]).count() * 2 < stack.len() {
+                continue;
+            }
+            for edge in &edges {
+                if continues_stack(edge, &bars, &stack) {
+                    result.extend_from_slice(&edge.pixels);
+                }
+            }
+            for i in stack {
+                result.extend_from_slice(&bars[i].pixels);
+            }
+        }
+    }
+    result
+}
+
+/// Grows the footprint without closing a visible gap between strokes.
+fn grow_separate_strokes(mask: &GrayImage, grow: u8) -> GrayImage {
+    let mut grown = dilate(mask, Norm::LInf, grow);
+    let (width, height) = (mask.width() as i32, mask.height() as i32);
+    let reach = 2 * i32::from(grow);
+    for (x, y, pixel) in grown.enumerate_pixels_mut() {
+        if pixel.0[0] == 0 || mask.get_pixel(x, y).0[0] != 0 {
+            continue;
+        }
+        let (x, y) = (x as i32, y as i32);
+        for (dx, dy) in [(1, 0), (0, 1), (1, 1), (1, -1)] {
+            let distance = |sign: i32| {
+                (1..=reach).find(|&distance| {
+                    let (nx, ny) = (x + sign * distance * dx, y + sign * distance * dy);
+                    nx >= 0
+                        && ny >= 0
+                        && nx < width
+                        && ny < height
+                        && mask.get_pixel(nx as u32, ny as u32).0[0] != 0
+                })
+            };
+            if let (Some(a), Some(b)) = (distance(-1), distance(1))
+                && a + b <= reach + 1
+            {
+                pixel.0[0] = 0;
+                break;
+            }
+        }
+    }
+    grown
+}
+
+/// Runs one candidate-generation pass and returns the pixels of every bar
+/// belonging to a selected stack.
+fn run_pass(planes: &Planes, white_index: &WhiteIndex, config: &Config) -> Vec<u32> {
+    let limits = Limits::new(planes.scale, config);
+    // Limit concurrent rotated buffers on large pages even on many-core hosts.
+    const BUFFER_BUDGET: usize = 400 * 1024 * 1024;
+    let side = planes.width + planes.height + 4;
+    let max_parallel = (BUFFER_BUDGET / (2 * side * side)).clamp(1, config.orientations);
+    let batch = config
+        .orientations
+        .div_ceil(config.orientations.div_ceil(max_parallel));
+    let mut strips = Vec::new();
+    for first in (0..config.orientations).step_by(batch) {
+        let chunk: Vec<_> = (first..(first + batch).min(config.orientations))
+            .into_par_iter()
+            .map(|index| {
+                directional_strips(
+                    planes,
+                    config,
+                    &limits,
+                    180.0 * index as f64 / config.orientations as f64,
+                )
+            })
+            .collect();
+        strips.extend(chunk.into_iter().flatten());
+    }
+    let groups = merge_strips(&strips, planes.width * planes.height);
+    let bars = measure_bars(groups, planes, white_index, &limits);
+    // A clipped flank cannot provide independent classifier evidence.
+    let (edge_bars, bars): (Vec<_>, Vec<_>) = bars.into_iter().partition(|bar| {
+        let border_pixels = bar
+            .pixels
+            .iter()
+            .filter(|&&pixel| {
+                let (x, y) = (pixel as usize % planes.width, pixel as usize / planes.width);
+                x == 0 || y == 0 || x + 1 == planes.width || y + 1 == planes.height
+            })
+            .count();
+        border_pixels as f64 >= config.close_share * bar.length
+    });
+    let stacks = find_stacks(&bars, config);
+    let debug = std::env::var_os("CENSOR_WHITE_DEBUG").is_some();
+    let mut selected: Vec<u32> = Vec::new();
+    for stack in stacks {
+        let features = stack_features(&bars, &stack, planes.width);
+        let probability = model::probability(&features);
+        if debug {
+            let mut min_x = usize::MAX;
+            let mut min_y = usize::MAX;
+            let mut max_x = 0usize;
+            let mut max_y = 0usize;
+            let mut mean_l = 0.0;
+            let mut mean_w = 0.0;
+            for &index in &stack {
+                let bar = &bars[index];
+                mean_l += bar.length;
+                mean_w += bar.width;
+                for &pixel in &bar.pixels {
+                    let (x, y) = (pixel as usize % planes.width, pixel as usize / planes.width);
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+            let n = stack.len() as f64;
+            eprintln!(
+                "WHITE stack p={probability:.3} n={} L={:.0} W={:.1} box=[{min_x},{min_y},{max_x},{max_y}]",
+                stack.len(),
+                mean_l / n,
+                mean_w / n
+            );
+        }
+        if probability >= MIN_PROBABILITY && paint_support(&bars, &stack, planes) {
+            for &index in &stack {
+                selected.extend_from_slice(&bars[index].pixels);
+            }
+            for edge in &edge_bars {
+                if continues_stack(edge, &bars, &stack) {
+                    selected.extend_from_slice(&edge.pixels);
+                }
+            }
+        }
+    }
+    selected
+}
+
+// Gaps in hatching on pale paper can also form a stack. Require bright
+// highlights or a consistent off-white paint tone, not just the paper floor.
+fn paint_support(bars: &[Bar], stack: &[usize], planes: &Planes) -> bool {
+    // Gaps in hatching often belong to a much larger connected sheet of paper.
+    if stack.iter().filter(|&&i| bars[i].iso <= 2.0).count() * 2 < stack.len() {
+        return false;
+    }
+    let mut shades = [0usize; 256 - WHITE_LEVEL as usize];
+    let mut total = 0;
+    for &index in stack {
+        for &pixel in &bars[index].pixels {
+            let tone = planes.luma[pixel as usize];
+            shades[tone.saturating_sub(WHITE_LEVEL) as usize] += 1;
+            total += 1;
+        }
+    }
+    let (offset, &peak) = shades.iter().enumerate().max_by_key(|&(_, n)| n).unwrap();
+    if peak * 5 < total {
+        return false;
+    }
+    // A gap inside a frame often resumes the same paper tone past its caps.
+    let tone = offset as u8 + WHITE_LEVEL;
+    let paper = stack.iter().filter(|&&i| {
+        let bar = &bars[i];
+        [-1., 1.].into_iter()
+            .flat_map(|sign| [4., 8., 12.].map(|d| sign * (bar.length / 2. + d)))
+            .filter(|&distance| {
+                let x = (bar.centre[0] + distance * bar.axis[0]).round() as isize as usize;
+                let y = (bar.centre[1] + distance * bar.axis[1]).round() as isize as usize;
+                x < planes.width && y < planes.height
+                    && planes.luma[y * planes.width + x].abs_diff(tone) <= 2
+            })
+            .count() >= 2
+    }).count();
+    paper * 2 < stack.len()
+        && (shades[(248 - WHITE_LEVEL) as usize..].iter().sum::<usize>() * 2 >= total
+            || shades.windows(3).any(|bins| bins.iter().sum::<usize>() * 5 >= total * 4)
+            || stack.iter().all(|&i| bars[i].iso < 1.1))
+}
+
+/// A missing edge flank is supported only by an aligned, regularly spaced,
+/// independently accepted stack on the visible side of the edge stroke.
+fn continues_stack(edge: &Bar, bars: &[Bar], stack: &[usize]) -> bool {
+    let mut supports = Vec::new();
+    for &index in stack {
+        let bar = &bars[index];
+        let pair = Pair::new(edge, bar);
+        if pair.degrees > 5.0
+            || pair.along > 0.15 * edge.length
+            || !(0.8..=1.25).contains(&(bar.length / edge.length))
+            || !(0.8..=1.25).contains(&(bar.width / edge.width))
+        {
+            continue;
+        }
+        let signed = (bar.centre[0] - edge.centre[0]) * edge.normal[0]
+            + (bar.centre[1] - edge.centre[1]) * edge.normal[1];
+        supports.push(signed);
+    }
+    supports.sort_by(|a, b| a.abs().total_cmp(&b.abs()));
+    if supports.len() < 3 {
+        return false;
+    }
+    let spacing = (supports[2] - supports[1]).abs();
+    if spacing < edge.width {
+        return false;
+    }
+    let tolerance = (0.2 * spacing).max(2.0);
+    supports[..3].iter().enumerate().all(|(index, &distance)| {
+        distance.signum() == supports[0].signum()
+            && (distance.abs() - (index + 1) as f64 * spacing).abs() <= tolerance
+    })
+}
+
+/// The page at analysis resolution: one flag byte and luma per pixel.
+#[derive(Clone)]
 struct Planes {
     flags: Vec<u8>,
+    luma: Vec<u8>,
     width: usize,
     height: usize,
-    /// Analysis extent over [`REFERENCE_EXTENT`].
     scale: f64,
 }
 
 impl Planes {
-    /// Pools every `factor` x `factor` block: paper only when all of it is
-    /// paper, ink when any of it is ink.
     fn new(image: &RgbImage, factor: usize) -> Self {
         let (page_width, page_height) = (image.width() as usize, image.height() as usize);
         let (width, height) = (page_width.div_ceil(factor), page_height.div_ceil(factor));
         let raw = image.as_raw();
         let mut flags = vec![0u8; width * height];
+        let mut luma_plane = vec![0u8; width * height];
         for y in 0..height {
             for x in 0..width {
                 let mut white = true;
                 let mut ink = false;
+                let mut luma_sum = 0u32;
+                let mut cells = 0u32;
                 for row in (y * factor)..((y + 1) * factor).min(page_height) {
                     for column in (x * factor)..((x + 1) * factor).min(page_width) {
                         let at = (row * page_width + column) * 3;
@@ -224,22 +554,27 @@ impl Planes {
                         white &= red.min(green).min(blue) >= WHITE_LEVEL;
                         let luma =
                             299 * u32::from(red) + 587 * u32::from(green) + 114 * u32::from(blue);
-                        ink |= luma / 1000 < INK_LUMA;
+                        let luma = luma / 1000;
+                        ink |= luma < INK_LUMA;
+                        luma_sum += luma;
+                        cells += 1;
                     }
                 }
-                flags[y * width + x] = (u8::from(white) * WHITE) | (u8::from(ink) * INK);
+                let index = y * width + x;
+                flags[index] = (u8::from(white) * WHITE) | (u8::from(ink) * INK);
+                luma_plane[index] = (luma_sum / cells.max(1)) as u8;
             }
         }
         let scale = width.max(height) as f64 / REFERENCE_EXTENT;
         Self {
             flags,
+            luma: luma_plane,
             width,
             height,
             scale,
         }
     }
 
-    /// Sets [`LARGE`] on every pixel within the rim of a large white region.
     fn mark_large_regions(&mut self) {
         let (width, height) = (self.width as u32, self.height as u32);
         let non_white: Vec<u8> = self
@@ -272,34 +607,98 @@ impl Planes {
     }
 }
 
-/// Pixel limits derived from the analysis scale.
+/// Eight-connected white components of the source page.
+struct WhiteIndex {
+    labels: Vec<u32>,
+    areas: Vec<u32>,
+}
+
+impl WhiteIndex {
+    fn new(planes: &Planes) -> Self {
+        let (width, height) = (planes.width, planes.height);
+        let mut labels = vec![0u32; width * height];
+        let mut areas = vec![0u32];
+        let mut stack: Vec<u32> = Vec::new();
+        let mut next = 1u32;
+        for start in 0..width * height {
+            if planes.flags[start] & WHITE == 0 || labels[start] != 0 {
+                continue;
+            }
+            labels[start] = next;
+            stack.push(start as u32);
+            let mut area = 0u32;
+            while let Some(index) = stack.pop() {
+                area += 1;
+                let (x, y) = (index as usize % width, index as usize / width);
+                for ny in y.saturating_sub(1)..=(y + 1).min(height - 1) {
+                    for nx in x.saturating_sub(1)..=(x + 1).min(width - 1) {
+                        let neighbour = ny * width + nx;
+                        if planes.flags[neighbour] & WHITE != 0 && labels[neighbour] == 0 {
+                            labels[neighbour] = next;
+                            stack.push(neighbour as u32);
+                        }
+                    }
+                }
+            }
+            areas.push(area);
+            next = next.saturating_add(1);
+        }
+        Self { labels, areas }
+    }
+
+    fn area_covering(&self, pixels: &[u32]) -> f64 {
+        let mut seen: Vec<u32> = pixels
+            .iter()
+            .map(|&pixel| self.labels[pixel as usize])
+            .filter(|&label| label != 0)
+            .collect();
+        seen.sort_unstable();
+        seen.dedup();
+        seen.into_iter()
+            .map(|label| u64::from(self.areas[label as usize]) as f64)
+            .sum()
+    }
+}
+
 struct Limits {
     rect_length: usize,
     rect_thickness: usize,
-    min_length: usize,
-    max_thickness: usize,
-    reach: usize,
-    depth: usize,
-    context_from: usize,
-    context_to: usize,
-    deviation: f64,
+    min_length: f64,
+    min_width: f64,
+    max_width: f64,
+    reach: f64,
+    close_dist: f64,
+    close_share: f64,
+    min_flank_ink: f64,
+    min_context_ink: f64,
+    edge_deviation: f64,
+    thickness_range: f64,
+    scale: f64,
+    config: Config,
 }
 
 impl Limits {
-    fn new(scale: f64) -> Self {
-        let scaled = |length: f64, minimum: usize| ((length * scale).round() as usize).max(minimum);
-        let context_from = scaled(CONTEXT_FROM, 2);
+    fn new(scale: f64, config: &Config) -> Self {
         Self {
-            rect_length: scaled(RECT_LENGTH, 3),
-            rect_thickness: scaled(RECT_THICKNESS, 3),
-            min_length: scaled(MIN_LENGTH, 4),
-            max_thickness: scaled(MAX_THICKNESS, 4),
-            reach: scaled(FLANK_REACH, 3),
-            depth: scaled(FLANK_DEPTH, 2),
-            context_from,
-            context_to: scaled(CONTEXT_TO, 0).max(context_from + 4),
-            deviation: MAX_EDGE_DEVIATION * scale,
+            rect_length: (config.rect_length * scale).round().max(3.0) as usize,
+            rect_thickness: (config.rect_thickness * scale).round().max(3.0) as usize,
+            min_length: config.min_length,
+            min_width: config.min_width,
+            max_width: config.max_width,
+            reach: 6.0,
+            close_dist: config.close_dist,
+            close_share: config.close_share,
+            min_flank_ink: config.min_flank_ink,
+            min_context_ink: config.min_context_ink,
+            edge_deviation: config.edge_deviation,
+            thickness_range: config.thickness_range,
+            scale,
+            config: *config,
         }
+    }
+
+    fn effective(&self, value: f64) -> f64 {
+        value * self.scale.max(1.0)
     }
 }
 
@@ -345,15 +744,11 @@ impl Frame {
         )
     }
 
-    /// Nearest-neighbour rotation of the flags; pixels off the page are
-    /// [`OUTSIDE`].
     fn rotate(&self, planes: &Planes) -> Vec<u8> {
         let mut canvas = vec![OUTSIDE; self.width * self.height];
         for (y, row) in canvas.chunks_exact_mut(self.width).enumerate() {
             for (x, cell) in row.iter_mut().enumerate() {
                 let (source_x, source_y) = self.to_source(x as f64, y as f64);
-                // Check the half-pixel bounds before casting: truncation is
-                // floor for nonnegative coordinates, including the outer rim.
                 let (source_x, source_y) = (source_x + 0.5, source_y + 0.5);
                 if source_x >= 0.0
                     && source_y >= 0.0
@@ -367,8 +762,6 @@ impl Frame {
         canvas
     }
 
-    /// Carries numbered regions on the canvas (`labels`, 1 to `count`, 0 for
-    /// none) back to the page grid as one pixel list per region.
     fn project(&self, labels: &[u16], count: usize, width: usize, height: usize) -> Vec<Vec<u32>> {
         let mut regions: Vec<Vec<u32>> = vec![Vec::new(); count];
         for y in 0..height {
@@ -391,30 +784,41 @@ impl Frame {
     }
 }
 
-/// The strips whose direction is `degrees`, each as the page pixels it
-/// covers.
-fn directional_strips(planes: &Planes, degrees: f64, limits: &Limits) -> Vec<Vec<u32>> {
+/// The strips whose direction is `degrees`, each as the page pixels it covers.
+fn directional_strips(
+    planes: &Planes,
+    config: &Config,
+    limits: &Limits,
+    degrees: f64,
+) -> Vec<Vec<u32>> {
     let frame = Frame::new(planes.width, planes.height, degrees);
     let canvas = frame.rotate(planes);
 
-    let mut candidates: Vec<u8> = canvas.iter().map(|&flags| flags & WHITE).collect();
+    let mut candidates: Vec<u8> = canvas
+        .iter()
+        .map(|&flags| {
+            if flags & WHITE != 0
+                && flags & BORDER == 0
+                && (!config.exclude_large || flags & LARGE == 0)
+            {
+                1
+            } else {
+                0
+            }
+        })
+        .collect();
     open_rectangle(
         &mut candidates,
         frame.width,
         limits.rect_length,
         limits.rect_thickness,
     );
-    for (cell, &flags) in candidates.iter_mut().zip(&canvas) {
-        if flags & LARGE != 0 {
-            *cell = 0;
-        }
-    }
 
     let mut labels: Vec<u16> = Vec::new();
     let mut count = 0usize;
-    each_component(&mut candidates, frame.width, frame.height, |pixels| {
+    each_component::<true>(&mut candidates, frame.width, frame.height, |pixels| {
         if count < usize::from(u16::MAX)
-            && limits.accepts(&canvas, frame.width, frame.height, pixels)
+            && accepts_strip(&canvas, frame.width, frame.height, pixels, limits)
         {
             if labels.is_empty() {
                 labels = vec![0u16; frame.width * frame.height];
@@ -429,19 +833,20 @@ fn directional_strips(planes: &Planes, degrees: f64, limits: &Limits) -> Vec<Vec
         return Vec::new();
     }
     drop((canvas, candidates));
-    frame.project(&labels, count, planes.width, planes.height)
+    let mut regions = frame.project(&labels, count, planes.width, planes.height);
+    // Projected ink distorts thickness and flank measurements before RF scoring.
+    for pixels in &mut regions {
+        pixels.retain(|&pixel| planes.flags[pixel as usize] & WHITE != 0);
+    }
+    regions.retain(|pixels| !pixels.is_empty());
+    regions
 }
 
 /// Morphological opening of the 0/1 `cells` by a `length` x `thickness`
-/// rectangle. Cells beyond the canvas edge count as set when eroding, so a
-/// band touching the edge is not shortened by it.
+/// rectangle.
 fn open_rectangle(cells: &mut [u8], width: usize, length: usize, thickness: usize) {
-    // The analysis grid is downsampled to a few thousand cells per side.
-    // Keep column counters narrow enough for vectorized updates.
     const FAR: u32 = u32::MAX / 2;
     let (length, thickness) = (length as u32, thickness as u32);
-    // Erosion: a cell survives when the run of set cells from it onward is
-    // long enough.
     for row in cells.chunks_exact_mut(width) {
         let mut run = FAR;
         for cell in row.iter_mut().rev() {
@@ -456,8 +861,6 @@ fn open_rectangle(cells: &mut [u8], width: usize, length: usize, thickness: usiz
             *cell = u8::from(*run >= thickness);
         }
     }
-    // Dilation by the same rectangle: a cell is set when a survivor lies
-    // within the preceding window.
     for row in cells.chunks_exact_mut(width) {
         let mut since = FAR;
         for cell in row.iter_mut() {
@@ -474,9 +877,10 @@ fn open_rectangle(cells: &mut [u8], width: usize, length: usize, thickness: usiz
     }
 }
 
-/// Calls `visit` with the pixel indices of every eight-connected component of
-/// cells equal to 1, and leaves those cells at 2.
-fn each_component(cells: &mut [u8], width: usize, height: usize, mut visit: impl FnMut(&[u32])) {
+/// Visits connected components of cells equal to 1, leaving those cells at 2.
+fn each_component<const DIAGONAL: bool>(
+    cells: &mut [u8], width: usize, height: usize, mut visit: impl FnMut(&[u32]),
+) {
     let mut stack: Vec<u32> = Vec::new();
     let mut pixels: Vec<u32> = Vec::new();
     for start in 0..cells.len() {
@@ -491,6 +895,9 @@ fn each_component(cells: &mut [u8], width: usize, height: usize, mut visit: impl
             let (x, y) = (index as usize % width, index as usize / width);
             for neighbour_y in y.saturating_sub(1)..=(y + 1).min(height - 1) {
                 for neighbour_x in x.saturating_sub(1)..=(x + 1).min(width - 1) {
+                    if !DIAGONAL && neighbour_x != x && neighbour_y != y {
+                        continue;
+                    }
                     let neighbour = neighbour_y * width + neighbour_x;
                     if cells[neighbour] == 1 {
                         cells[neighbour] = 2;
@@ -503,17 +910,12 @@ fn each_component(cells: &mut [u8], width: usize, height: usize, mut visit: impl
     }
 }
 
-/// A candidate band measured column by column on its frame's canvas.
+/// Per-column measurement of a candidate band on its rotated canvas.
 struct Strip {
-    /// Canvas column of every column the band occupies, with the topmost and
-    /// bottommost band row in it.
     columns: Vec<usize>,
     top: Vec<usize>,
     bottom: Vec<usize>,
-    /// Columns from the band's first to its last, occupied or not.
     span: usize,
-    /// Rows from the band's first to its last.
-    rows: usize,
 }
 
 impl Strip {
@@ -535,140 +937,204 @@ impl Strip {
             top[x] = top[x].min(y);
             bottom[x] = bottom[x].max(y);
         }
-        let mut strip = Self {
-            columns: Vec::new(),
-            top: Vec::new(),
-            bottom: Vec::new(),
-            span,
-            rows: last - first + 1,
-        };
+        let mut columns = Vec::new();
+        let mut tops = Vec::new();
+        let mut bottoms = Vec::new();
         for offset in 0..span {
             if top[offset] != usize::MAX {
-                strip.columns.push(left + offset);
-                strip.top.push(top[offset]);
-                strip.bottom.push(bottom[offset]);
+                columns.push(left + offset);
+                tops.push(top[offset]);
+                bottoms.push(bottom[offset]);
             }
         }
-        strip
+        let _ = (first, last);
+        Self {
+            columns,
+            top: tops,
+            bottom: bottoms,
+            span,
+        }
     }
+}
 
-    fn median_thickness(&self) -> usize {
-        let mut thickness: Vec<usize> = self
-            .top
+fn accepts_strip(
+    canvas: &[u8],
+    width: usize,
+    height: usize,
+    pixels: &[u32],
+    limits: &Limits,
+) -> bool {
+    if pixels.len() < 200 {
+        return false;
+    }
+    let (mut min_x, mut max_x) = (usize::MAX, 0);
+    for &pixel in pixels {
+        let x = pixel as usize % width;
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+    }
+    if (max_x - min_x + 1) < limits.min_length as usize {
+        return false;
+    }
+    let strip = Strip::measure(pixels, width);
+    if (strip.span as f64) < limits.min_length || strip.columns.len() < 10 {
+        return false;
+    }
+    let lo = strip.span as f64 * 0.12;
+    let hi = strip.span as f64 * 0.88;
+    let start = strip.columns[0] as f64;
+    let interior: Vec<usize> = (0..strip.columns.len())
+        .filter(|&i| {
+            let column = strip.columns[i] as f64;
+            column >= start + lo && column <= start + hi
+        })
+        .collect();
+    if interior.len() < 10 {
+        return false;
+    }
+    let thickness: Vec<f64> = interior
+        .iter()
+        .map(|&i| (strip.bottom[i] - strip.top[i] + 1) as f64)
+        .collect();
+    let mut sorted_th = thickness.clone();
+    sorted_th.sort_by(f64::total_cmp);
+    let median = percentile_sorted(&sorted_th, 50.0);
+    if median < limits.min_width || median > limits.max_width {
+        return false;
+    }
+    let p10 = percentile_sorted(&sorted_th, 10.0);
+    let p90 = percentile_sorted(&sorted_th, 90.0);
+    if p90 - p10 > limits.effective(limits.thickness_range) {
+        return false;
+    }
+    let deviation_limit = limits.effective(limits.edge_deviation);
+    for edge in [&strip.top, &strip.bottom] {
+        let columns: Vec<f64> = interior
             .iter()
-            .zip(&self.bottom)
-            .map(|(top, bottom)| bottom - top + 1)
+            .map(|&i| strip.columns[i] as f64)
             .collect();
-        thickness.sort_unstable();
-        thickness[thickness.len() / 2]
-    }
-}
-
-/// What lies just beyond one long edge of a band.
-struct Flank {
-    ink: f64,
-    longest_run: f64,
-    transitions: f64,
-    context: f64,
-}
-
-impl Limits {
-    /// Whether the band made of `pixels` is a stroke candidate.
-    fn accepts(&self, canvas: &[u8], width: usize, height: usize, pixels: &[u32]) -> bool {
-        if pixels.len() < self.min_length * self.rect_thickness {
+        let values: Vec<f64> = interior.iter().map(|&i| edge[i] as f64).collect();
+        if edge_deviation_of(&columns, &values) > deviation_limit {
             return false;
         }
-        let strip = Strip::measure(pixels, width);
-        if strip.span < self.min_length
-            || strip.rows < self.rect_thickness
-            || strip.median_thickness() > self.max_thickness
-        {
-            return false;
-        }
-        let upper = self.flank(canvas, width, height, &strip, true);
-        let lower = self.flank(canvas, width, height, &strip, false);
-        textured(&upper)
-            && textured(&lower)
-            && 0.5 * (upper.context + lower.context) >= MIN_CONTEXT_INK
-            && edge_deviation(&strip.columns, &strip.top)
-                .max(edge_deviation(&strip.columns, &strip.bottom))
-                <= self.deviation
     }
-
-    /// Samples the page beyond the upper or lower edge of `strip`, starting at
-    /// the first pixel that is not paper within reach of the band.
-    fn flank(
-        &self,
-        canvas: &[u8],
-        width: usize,
-        height: usize,
-        strip: &Strip,
-        upper: bool,
-    ) -> Flank {
-        let edges = if upper { &strip.top } else { &strip.bottom };
+    let mut unsupported_flanks = 0;
+    for upper in [true, false] {
         let step: isize = if upper { -1 } else { 1 };
-        let last_row = height as isize - 1;
-        let count = strip.columns.len();
-        let (mut ink, mut context) = (0usize, 0usize);
-        let (mut previous, mut run, mut longest, mut transitions) = (false, 0usize, 0usize, 0usize);
-        for (index, (&x, &edge)) in strip.columns.iter().zip(edges).enumerate() {
-            let mut boundary = edge as isize + step * (self.reach as isize + 1);
-            for distance in 1..=(self.reach as isize + 1) {
-                let row = edge as isize + step * distance;
-                if row < 0 || row > last_row {
-                    boundary = row.clamp(0, last_row);
-                    break;
-                }
-                if canvas[row as usize * width + x] & WHITE == 0 {
-                    boundary = row;
-                    break;
-                }
-            }
-            let is_ink = |offset: usize| {
-                let row = (boundary + step * offset as isize).clamp(0, last_row);
-                canvas[row as usize * width + x] & INK != 0
-            };
-            let mut any = false;
-            for offset in 0..self.depth {
-                let sampled = is_ink(offset);
-                ink += usize::from(sampled);
-                any |= sampled;
-            }
-            for offset in self.context_from..self.context_to {
-                context += usize::from(is_ink(offset));
-            }
-            if index > 0 && any != previous {
-                transitions += 1;
-            }
-            run = if any { run + 1 } else { 0 };
-            longest = longest.max(run);
-            previous = any;
+        let edge = if upper { &strip.top } else { &strip.bottom };
+        let clipped = interior
+            .iter()
+            .filter(|&&i| {
+                let row = edge[i] as isize + step;
+                row < 0
+                    || row >= height as isize
+                    || canvas[row as usize * width + strip.columns[i]] & BORDER != 0
+            })
+            .count();
+        if clipped as f64 / interior.len() as f64 >= limits.close_share {
+            unsupported_flanks += 1;
+            continue;
         }
-        Flank {
-            ink: ink as f64 / (self.depth * count) as f64,
-            longest_run: longest as f64 / count as f64,
-            transitions: transitions as f64 / count as f64,
-            context: context as f64 / ((self.context_to - self.context_from) * count) as f64,
+        let mut close = 0usize;
+        let mut ink_near = 0.0f64;
+        let mut context = 0.0f64;
+        let mut narrow_context = 0.0f64;
+        let mut narrow_columns = 0;
+        for &i in &interior {
+            let column = strip.columns[i];
+            let edge_row = edge[i] as isize;
+            let mut boundary: Option<isize> = None;
+            for distance in 1..=limits.reach as isize {
+                let row = edge_row + step * distance;
+                if row < 0 || row >= height as isize {
+                    break;
+                }
+                if canvas[row as usize * width + column] & WHITE == 0 {
+                    boundary = Some(distance);
+                    break;
+                }
+            }
+            if let Some(distance) = boundary
+                && distance as f64 <= limits.close_dist
+            {
+                close += 1;
+            }
+            let boundary = boundary.unwrap_or(limits.reach as isize + 1);
+            let row = edge_row + step * boundary;
+            let mut hits = 0;
+            // Sample outside the band across the existing near-edge reach,
+            // rather than aliasing a stipple row or counting the white interior.
+            for offset in 0..limits.reach as isize {
+                let sample = (row + step * offset).clamp(0, height as isize - 1) as usize;
+                if canvas[sample * width + column] & INK != 0 {
+                    hits += 1;
+                }
+            }
+            ink_near += hits as f64 / limits.reach;
+            // Another stroke can occlude all distant context in a narrow gap.
+            let mut gap_ink = 0.0;
+            for offset in 0..=limits.effective(4.0).max(0.5 * median).ceil() as isize {
+                let sample = row + step * offset;
+                if sample < 0 || sample >= height as isize {
+                    break;
+                }
+                let flags = canvas[sample as usize * width + column];
+                if flags & WHITE != 0 {
+                    if offset > 0
+                        && (0..limits.rect_thickness).all(|distance| {
+                            let sample = sample + step * distance as isize;
+                            sample >= 0
+                                && sample < height as isize
+                                && canvas[sample as usize * width + column] & (WHITE | BORDER)
+                                    == WHITE
+                        })
+                    {
+                        narrow_columns += 1;
+                        narrow_context += gap_ink / offset as f64;
+                    }
+                    break;
+                }
+                gap_ink += f64::from(flags & INK != 0);
+            }
+            for distance in (4..=14).step_by(2) {
+                let sample =
+                    (row + step * distance).clamp(0, height as isize - 1) as usize;
+                if canvas[sample * width + column] & INK != 0 {
+                    context += 1.0;
+                }
+            }
+        }
+        let count = interior.len() as f64;
+        let close_share = close as f64 / count;
+        let ink_share = ink_near / count;
+        let mut context_share = context / (count * 6.0);
+        if narrow_columns as f64 >= limits.close_share * count {
+            context_share = context_share.max(narrow_context / count);
+        }
+        if close_share < limits.close_share {
+            return false;
+        }
+        if ink_share < limits.min_flank_ink || context_share < limits.min_context_ink {
+            // A narrow gap can fall entirely between rows of dots. The opposite
+            // flank must still show ink, and a second band must bound the gap.
+            if (narrow_columns as f64) < 0.95 * count {
+                return false;
+            }
+            unsupported_flanks += 1;
         }
     }
+    unsupported_flanks <= 1
 }
 
-fn textured(flank: &Flank) -> bool {
-    flank.longest_run <= FLANK_MAX_RUN
-        && FLANK_INK.contains(&flank.ink)
-        && flank.transitions >= FLANK_MIN_TRANSITIONS
-}
-
-/// 80th percentile of the distance of `edge` from its least-squares line.
-fn edge_deviation(columns: &[usize], edge: &[usize]) -> f64 {
+fn edge_deviation_of(columns: &[f64], values: &[f64]) -> f64 {
     let count = columns.len() as f64;
-    let mean_x = columns.iter().map(|&x| x as f64).sum::<f64>() / count;
-    let mean_y = edge.iter().map(|&y| y as f64).sum::<f64>() / count;
+    let mean_x = columns.iter().sum::<f64>() / count;
+    let mean_y = values.iter().sum::<f64>() / count;
     let (mut variance, mut covariance) = (0.0, 0.0);
-    for (&x, &y) in columns.iter().zip(edge) {
-        let dx = x as f64 - mean_x;
+    for (&x, &y) in columns.iter().zip(values) {
+        let dx = x - mean_x;
         variance += dx * dx;
-        covariance += dx * (y as f64 - mean_y);
+        covariance += dx * (y - mean_y);
     }
     let slope = if variance > 0.0 {
         covariance / variance
@@ -677,15 +1143,42 @@ fn edge_deviation(columns: &[usize], edge: &[usize]) -> f64 {
     };
     let mut residuals: Vec<f64> = columns
         .iter()
-        .zip(edge)
-        .map(|(&x, &y)| (y as f64 - mean_y - slope * (x as f64 - mean_x)).abs())
+        .zip(values)
+        .map(|(&x, &y)| (y - mean_y - slope * (x - mean_x)).abs())
         .collect();
     residuals.sort_by(f64::total_cmp);
     residuals[((residuals.len() - 1) as f64 * 0.8).round() as usize]
 }
 
-/// Groups strips that cover the same page area. Each group is the sorted,
-/// deduplicated union of its strips' pixels.
+fn percentile_sorted(sorted: &[f64], percentile: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let position = (percentile / 100.0) * (sorted.len() - 1) as f64;
+    let lower = position.floor() as usize;
+    let upper = position.ceil() as usize;
+    let fraction = position - lower as f64;
+    sorted[lower] * (1.0 - fraction) + sorted[upper] * fraction
+}
+
+fn median(values: &mut [f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.sort_by(f64::total_cmp);
+    let middle = values.len() / 2;
+    if values.len() % 2 == 0 {
+        0.5 * (values[middle - 1] + values[middle])
+    } else {
+        values[middle]
+    }
+}
+
+/// Groups strips that cover the same page area. Any shared pixel merges two
+/// strips, matching the prototype's inverted-index union.
 fn merge_strips(strips: &[Vec<u32>], page_len: usize) -> Vec<Vec<u32>> {
     const NONE: u32 = u32::MAX;
 
@@ -700,31 +1193,30 @@ fn merge_strips(strips: &[Vec<u32>], page_len: usize) -> Vec<Vec<u32>> {
     if strips.is_empty() {
         return Vec::new();
     }
-    // Several orientations may cover the same pixel. Count every pair, not
-    // just the first owner, so a crossing strip cannot hide a later overlap.
-    // Projection visits a pixel at most once per orientation.
     let mut heads = vec![NONE; page_len];
     let mut links: Vec<(u32, u32)> = Vec::new();
     let mut parent: Vec<usize> = (0..strips.len()).collect();
     for (index, pixels) in strips.iter().enumerate() {
         let mut shared: HashMap<u32, usize> = HashMap::new();
         for &pixel in pixels {
-            let head = &mut heads[pixel as usize];
-            let mut cursor = *head;
+            let mut cursor = heads[pixel as usize];
             while cursor != NONE {
                 let (owner, next) = links[cursor as usize];
-                *shared.entry(owner).or_default() += 1;
+                shared
+                    .entry(owner)
+                    .and_modify(|count| *count += 1)
+                    .or_insert(1);
                 cursor = next;
             }
-            links.push((index as u32, *head));
-            *head = (links.len() - 1) as u32;
+            links.push((index as u32, heads[pixel as usize]));
+            heads[pixel as usize] = (links.len() - 1) as u32;
         }
-        for (other, count) in shared {
-            let smaller = pixels.len().min(strips[other as usize].len());
-            if count as f64 >= MIN_OVERLAP * smaller as f64 {
-                let (first, second) = (root(&mut parent, index), root(&mut parent, other as usize));
-                parent[first] = second;
-            }
+        for (other, _count) in shared {
+            let (first, second) = (
+                root(&mut parent, index),
+                root(&mut parent, other as usize),
+            );
+            parent[first] = second;
         }
     }
 
@@ -745,80 +1237,281 @@ fn merge_strips(strips: &[Vec<u32>], page_len: usize) -> Vec<Vec<u32>> {
     groups
 }
 
-/// Merged strips, measured as a rectangle of equal second moments.
+/// A merged strip measured on the source page, with its classifier features.
 struct Bar {
     centre: [f64; 2],
-    /// Unit vector along the bar.
     axis: [f64; 2],
+    normal: [f64; 2],
+    angle: f64,
     length: f64,
     width: f64,
+    fill: f64,
+    run: f64,
+    iso: f64,
+    tex: f64,
+    wht: f64,
+    ivar: f64,
+    cap: f64,
+    capr: f64,
     pixels: Vec<u32>,
 }
 
-impl Bar {
-    fn measure(pixels: Vec<u32>, width: usize) -> Self {
-        let count = pixels.len() as f64;
-        let at = |pixel: u32| {
-            (
-                (pixel as usize % width) as f64,
-                (pixel as usize / width) as f64,
-            )
-        };
-        let (mut sum_x, mut sum_y) = (0.0, 0.0);
-        for &pixel in &pixels {
-            let (x, y) = at(pixel);
-            sum_x += x;
-            sum_y += y;
+fn measure_bars(
+    groups: Vec<Vec<u32>>,
+    planes: &Planes,
+    white_index: &WhiteIndex,
+    limits: &Limits,
+) -> Vec<Bar> {
+    let longest = planes.width.max(planes.height) as f64;
+    let min_pixels = (limits.config.min_length * limits.config.min_width).ceil() as usize;
+    let mut bars = Vec::new();
+    for pixels in groups {
+        if pixels.len() < min_pixels {
+            continue;
         }
-        let centre = [sum_x / count, sum_y / count];
-        let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
-        for &pixel in &pixels {
-            let (x, y) = at(pixel);
-            let (dx, dy) = (x - centre[0], y - centre[1]);
-            xx += dx * dx;
-            xy += dx * dy;
-            yy += dy * dy;
+        let bar = measure_bar(pixels, planes, white_index);
+        let config = &limits.config;
+        if bar.length < config.min_length
+            || bar.width < config.min_width
+            || bar.width > config.max_width
+            || bar.length < 2.0 * bar.width
+            || bar.fill < 0.72
+            || bar.run > config.run_med_max
+            || bar.length > 0.55 * longest
+        {
+            continue;
         }
-        let (xx, xy, yy) = (xx / count, xy / count, yy / count);
-        let mean = 0.5 * (xx + yy);
-        let spread = (0.25 * (xx - yy) * (xx - yy) + xy * xy).sqrt();
-        let angle = 0.5 * (2.0 * xy).atan2(xx - yy);
-        Self {
-            centre,
-            axis: [angle.cos(), angle.sin()],
-            length: (12.0 * (mean + spread)).sqrt(),
-            width: (12.0 * (mean - spread).max(1e-9)).sqrt(),
-            pixels,
+        bars.push(bar);
+    }
+    bars
+}
+
+fn measure_bar(pixels: Vec<u32>, planes: &Planes, white_index: &WhiteIndex) -> Bar {
+    let (width, height) = (planes.width, planes.height);
+    let count = pixels.len() as f64;
+    let (mut sum_x, mut sum_y) = (0.0f64, 0.0f64);
+    for &pixel in &pixels {
+        sum_x += (pixel as usize % width) as f64;
+        sum_y += (pixel as usize / width) as f64;
+    }
+    let centre = [sum_x / count, sum_y / count];
+    let (mut xx, mut xy, mut yy) = (0.0f64, 0.0f64, 0.0f64);
+    for &pixel in &pixels {
+        let x = (pixel as usize % width) as f64;
+        let y = (pixel as usize / width) as f64;
+        let (dx, dy) = (x - centre[0], y - centre[1]);
+        xx += dx * dx;
+        xy += dx * dy;
+        yy += dy * dy;
+    }
+    let (xx, xy, yy) = (xx / count, xy / count, yy / count);
+    let angle = 0.5 * (2.0 * xy).atan2(xx - yy);
+    let axis = [angle.cos(), angle.sin()];
+    let normal = [-axis[1], axis[0]];
+    let mut u: Vec<f64> = Vec::with_capacity(pixels.len());
+    let mut v: Vec<f64> = Vec::with_capacity(pixels.len());
+    for &pixel in &pixels {
+        let x = (pixel as usize % width) as f64;
+        let y = (pixel as usize / width) as f64;
+        let (dx, dy) = (x - centre[0], y - centre[1]);
+        u.push(dx * axis[0] + dy * axis[1]);
+        v.push(dx * normal[0] + dy * normal[1]);
+    }
+    let mut sorted_u = u.clone();
+    let mut sorted_v = v.clone();
+    sorted_u.sort_by(f64::total_cmp);
+    sorted_v.sort_by(f64::total_cmp);
+    let length = percentile_sorted(&sorted_u, 99.0) - percentile_sorted(&sorted_u, 1.0) + 1.0;
+    let bar_width = percentile_sorted(&sorted_v, 98.0) - percentile_sorted(&sorted_v, 2.0) + 1.0;
+    let area = pixels.len() as f64;
+    let fill = area / (length * bar_width + 1e-9);
+
+    // Boundary/run and per-column ink variation.
+    let mut run_samples: Vec<f64> = Vec::new();
+    let mut column_inks: Vec<f64> = Vec::new();
+    for sign in [-1.0f64, 1.0f64] {
+        for step in 0..25 {
+            let t = -0.38 * length + 0.76 * length * step as f64 / 24.0;
+            let mut boundary: Option<i32> = None;
+            for d in 0..9 {
+                let px = (centre[0]
+                    + t * axis[0]
+                    + sign * (bar_width / 2.0 + d as f64) * normal[0])
+                    .round();
+                let py = (centre[1]
+                    + t * axis[1]
+                    + sign * (bar_width / 2.0 + d as f64) * normal[1])
+                    .round();
+                if px < 0.0 || py < 0.0 || px >= width as f64 || py >= height as f64 {
+                    break;
+                }
+                let index = py as usize * width + px as usize;
+                if planes.flags[index] & WHITE == 0 {
+                    boundary = Some(d);
+                    break;
+                }
+            }
+            let Some(bd) = boundary else {
+                continue;
+            };
+            let mut run = 0.0f64;
+            for d in bd..bd + 10 {
+                let px = (centre[0]
+                    + t * axis[0]
+                    + sign * (bar_width / 2.0 + d as f64) * normal[0])
+                    .round();
+                let py = (centre[1]
+                    + t * axis[1]
+                    + sign * (bar_width / 2.0 + d as f64) * normal[1])
+                    .round();
+                if px < 0.0 || py < 0.0 || px >= width as f64 || py >= height as f64 {
+                    break;
+                }
+                if planes.luma[py as usize * width + px as usize] < INK_LUMA as u8 {
+                    run += 1.0;
+                } else {
+                    break;
+                }
+            }
+            run_samples.push(run);
+            let mut hits = 0.0f64;
+            for d in bd..(bd + 3).min(12) {
+                let px = (centre[0]
+                    + t * axis[0]
+                    + sign * (bar_width / 2.0 + d as f64) * normal[0])
+                    .round();
+                let py = (centre[1]
+                    + t * axis[1]
+                    + sign * (bar_width / 2.0 + d as f64) * normal[1])
+                    .round();
+                if px >= 0.0
+                    && py >= 0.0
+                    && px < width as f64
+                    && py < height as f64
+                    && planes.luma[py as usize * width + px as usize] < INK_LUMA as u8
+                {
+                    hits += 1.0;
+                }
+            }
+            column_inks.push(hits / 3.0);
         }
     }
-}
+    let run = median(&mut run_samples);
+    let ivar = if column_inks.is_empty() {
+        0.0
+    } else {
+        let mean = column_inks.iter().sum::<f64>() / column_inks.len() as f64;
+        (column_inks
+            .iter()
+            .map(|value| (value - mean) * (value - mean))
+            .sum::<f64>()
+            / column_inks.len() as f64)
+            .sqrt()
+    };
 
-/// The merged strips that could be brush strokes.
-fn select_bars(groups: Vec<Vec<u32>>, planes: &Planes, limits: &Limits) -> Vec<Bar> {
-    let longest = planes.width.max(planes.height) as f64;
-    let min_area = limits.min_length * limits.rect_thickness;
-    let widths = MIN_BAR_WIDTH * planes.scale..=MAX_BAR_WIDTH * planes.scale;
-    groups
-        .into_iter()
-        .filter(|pixels| pixels.len() >= min_area)
-        .map(|pixels| Bar::measure(pixels, planes.width))
-        .filter(|bar| {
-            bar.length >= MIN_LENGTH * planes.scale
-                && bar.length <= MAX_BAR_LENGTH * longest
-                && widths.contains(&bar.width)
-                && bar.length >= MIN_ELONGATION * bar.width
-        })
-        .collect()
-}
+    let iso = white_index.area_covering(&pixels) / area.max(1.0);
 
-/// Largest angle between two bars that can still be strokes of one stack.
-fn angle_tolerance(first: &Bar, second: &Bar) -> f64 {
-    let width = 0.5 * (first.width + second.width);
-    let shorter = first.length.min(second.length);
-    (DIVERGENCE * width / shorter)
-        .atan()
-        .to_degrees()
-        .clamp(MIN_ANGLE_TOLERANCE, MAX_ANGLE_TOLERANCE)
+    // Cap shape from a width profile in 2 px bins along the axis.
+    let (mut umin, mut umax) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &value in &u {
+        umin = umin.min(value);
+        umax = umax.max(value);
+    }
+    let nbins = (((umax - umin + 1.0) / 2.0).floor() as usize).max(3);
+    let mut histogram = vec![0u32; nbins];
+    let edge_span = umax + 1e-3 - umin;
+    for &value in &u {
+        let mut bin = (((value - umin) / edge_span) * nbins as f64).floor() as isize;
+        bin = bin.clamp(0, nbins as isize - 1);
+        histogram[bin as usize] += 1;
+    }
+    let mid_start = (nbins as f64 * 0.25) as usize;
+    let mid_end = ((nbins as f64 * 0.75) as usize).max(mid_start + 1).min(nbins);
+    let mut mid: Vec<f64> = histogram[mid_start..mid_end]
+        .iter()
+        .map(|&value| value as f64)
+        .collect();
+    let full = if mid.is_empty() {
+        1.0
+    } else {
+        median(&mut mid)
+    };
+    let threshold = 0.72 * full;
+    let mut left = nbins;
+    for (index, &value) in histogram.iter().enumerate() {
+        if value as f64 >= threshold {
+            left = index;
+            break;
+        }
+    }
+    let mut right = nbins;
+    for (index, &value) in histogram.iter().enumerate().rev() {
+        if value as f64 >= threshold {
+            right = nbins - 1 - index;
+            break;
+        }
+    }
+    let caps = (left + right) as f64 * 2.0;
+    let capr = caps / (2 * nbins).max(1) as f64;
+    let cap = caps / bar_width.max(1.0);
+
+    // Local 5x5 luma range and white share beside both long edges.
+    let (mut tex_hits, mut white_hits, mut tex_total) = (0u32, 0u32, 0u32);
+    for sign in [-1.0f64, 1.0f64] {
+        for step in 0..13 {
+            let t = -0.38 * length + 0.76 * length * step as f64 / 12.0;
+            for distance in [4.0f64, 7.0, 10.0, 13.0, 16.0] {
+                let px = (centre[0]
+                    + t * axis[0]
+                    + sign * (bar_width / 2.0 + distance) * normal[0])
+                    .round();
+                let py = (centre[1]
+                    + t * axis[1]
+                    + sign * (bar_width / 2.0 + distance) * normal[1])
+                    .round();
+                let px = px as isize;
+                let py = py as isize;
+                if px < 2 || py < 2 || px >= width as isize - 2 || py >= height as isize - 2 {
+                    continue;
+                }
+                tex_total += 1;
+                let (mut min_luma, mut max_luma) = (255u8, 0u8);
+                for ny in py - 2..=py + 2 {
+                    for nx in px - 2..=px + 2 {
+                        let value = planes.luma[ny as usize * width + nx as usize];
+                        min_luma = min_luma.min(value);
+                        max_luma = max_luma.max(value);
+                    }
+                }
+                if max_luma - min_luma >= 100 {
+                    tex_hits += 1;
+                }
+                if planes.luma[py as usize * width + px as usize] >= 245 {
+                    white_hits += 1;
+                }
+            }
+        }
+    }
+    let tex = tex_hits as f64 / tex_total.max(1) as f64;
+    let wht = white_hits as f64 / tex_total.max(1) as f64;
+
+    Bar {
+        centre,
+        axis,
+        normal,
+        angle: angle.to_degrees(),
+        length,
+        width: bar_width,
+        fill,
+        run,
+        iso,
+        tex,
+        wht,
+        ivar,
+        cap,
+        capr,
+        pixels,
+    }
 }
 
 /// How two bars sit relative to each other, along their mean axis.
@@ -859,19 +1552,17 @@ impl Pair {
     }
 }
 
-/// Whether `first` and `second` are neighbours in a stack: roughly parallel
-/// and alike in width, overlapping along their axes, a few widths apart, and
-/// with no other parallel bar between them.
-fn neighbours(bars: &[Bar], first: usize, second: usize) -> bool {
+fn neighbours(bars: &[Bar], first: usize, second: usize, config: &Config) -> bool {
     let (a, b) = (&bars[first], &bars[second]);
     let pair = Pair::new(a, b);
     let width = 0.5 * (a.width + b.width);
     let length = 0.5 * (a.length + b.length);
-    if pair.degrees > angle_tolerance(a, b)
-        || !WIDTH_RATIO.contains(&(a.width / b.width))
-        || pair.along > MAX_OFFSET * length
-        || pair.across < MIN_SEPARATION * width
-        || pair.across > MAX_SEPARATION * width
+    if pair.degrees > config.max_angle
+        || a.width / b.width < config.min_width_ratio
+        || a.width / b.width > config.max_width_ratio
+        || pair.along > config.max_offset * length
+        || pair.across < config.min_separation * width
+        || pair.across > config.max_separation * width
     {
         return false;
     }
@@ -887,25 +1578,23 @@ fn neighbours(bars: &[Bar], first: usize, second: usize) -> bool {
             return false;
         }
         let at = project(other.centre);
-        if at <= near + 0.5 * width || at >= far - 0.5 * width {
+        if at <= near + 0.4 * width || at >= far - 0.4 * width {
             return false;
         }
         let along = ((other.centre[0] - middle[0]) * pair.axis[0]
             + (other.centre[1] - middle[1]) * pair.axis[1])
             .abs();
         let dot = pair.axis[0] * other.axis[0] + pair.axis[1] * other.axis[1];
-        let tolerance = 0.5 * (angle_tolerance(a, other) + angle_tolerance(b, other));
-        along <= MAX_OFFSET * length && dot.abs().min(1.0).acos().to_degrees() <= tolerance
+        let degrees = dot.abs().min(1.0).acos().to_degrees();
+        along <= config.max_offset * length && degrees <= config.max_angle
     })
 }
 
-/// Connected groups of neighbouring bars with at least [`MIN_STACK_BARS`]
-/// members, as indices into `bars`.
-fn find_stacks(bars: &[Bar]) -> Vec<Vec<usize>> {
+fn find_stacks(bars: &[Bar], config: &Config) -> Vec<Vec<usize>> {
     let mut adjacent = vec![Vec::new(); bars.len()];
     for first in 0..bars.len() {
         for second in first + 1..bars.len() {
-            if neighbours(bars, first, second) {
+            if neighbours(bars, first, second, config) {
                 adjacent[first].push(second);
                 adjacent[second].push(first);
             }
@@ -929,11 +1618,130 @@ fn find_stacks(bars: &[Bar]) -> Vec<Vec<usize>> {
                 }
             }
         }
-        if members.len() >= MIN_STACK_BARS {
+        if members.len() < config.min_stack {
+            continue;
+        }
+        let average: f64 =
+            members.iter().map(|&index| bars[index].length).sum::<f64>() / members.len() as f64;
+        if average >= config.stack_min_avg_len {
             stacks.push(members);
         }
     }
     stacks
+}
+
+fn mean_of(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        0.0
+    } else {
+        values.iter().sum::<f64>() / values.len() as f64
+    }
+}
+
+fn std_of(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mean = mean_of(values);
+    (values
+        .iter()
+        .map(|value| (value - mean) * (value - mean))
+        .sum::<f64>()
+        / values.len() as f64)
+        .sqrt()
+}
+
+fn min_of(values: &[f64]) -> f64 {
+    values.iter().copied().fold(f64::INFINITY, f64::min)
+}
+
+fn max_of(values: &[f64]) -> f64 {
+    values.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+}
+
+/// Feature vector in the exact order expected by the embedded model.
+fn stack_features(bars: &[Bar], members: &[usize], page_width: usize) -> [f32; 47] {
+    let info: Vec<&Bar> = members.iter().map(|&index| &bars[index]).collect();
+    let length: Vec<f64> = info.iter().map(|bar| bar.length).collect();
+    let width: Vec<f64> = info.iter().map(|bar| bar.width).collect();
+    let fill: Vec<f64> = info.iter().map(|bar| bar.fill).collect();
+    let run: Vec<f64> = info.iter().map(|bar| bar.run).collect();
+    let iso: Vec<f64> = info.iter().map(|bar| bar.iso).collect();
+    let tex: Vec<f64> = info.iter().map(|bar| bar.tex).collect();
+    let wht: Vec<f64> = info.iter().map(|bar| bar.wht).collect();
+    let ivar: Vec<f64> = info.iter().map(|bar| bar.ivar).collect();
+    let cap: Vec<f64> = info.iter().map(|bar| bar.cap).collect();
+    let capr: Vec<f64> = info.iter().map(|bar| bar.capr).collect();
+
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    // Match the prototype: the stack box is the bounding box of all bar pixels.
+    for bar in &info {
+        for &pixel in &bar.pixels {
+            let x = (pixel as usize % page_width) as f64;
+            let y = (pixel as usize / page_width) as f64;
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+    }
+    let bw = max_x - min_x;
+    let bh = max_y - min_y;
+    let bare = bw * bh;
+    let baspect = bw.max(bh) / bw.min(bh).max(1.0);
+
+    let degrees: Vec<f64> = info.iter().map(|bar| bar.angle.to_radians() * 2.0).collect();
+    let wrapped: Vec<f64> = degrees
+        .iter()
+        .map(|&angle| angle.sin().atan2(angle.cos()) * 0.5)
+        .collect();
+    let ang_spread = std_of(&wrapped);
+    let loverw = mean_of(&length) / mean_of(&width).max(1.0);
+
+    let lookup = |name: &str| -> f64 {
+        match name {
+            "LoverW" => return loverw,
+            "ang_spread" => return ang_spread,
+            "bare" => return bare,
+            "baspect" => return baspect,
+            "bh" => return bh,
+            "bw" => return bw,
+            "n" => return info.len() as f64,
+            _ => {}
+        }
+        let (base, stat) = match name.rsplit_once('_') {
+            Some(parts) => parts,
+            None => return 0.0,
+        };
+        let values: &[f64] = match base {
+            "C" => &cap,
+            "Cr" => &capr,
+            "F" => &fill,
+            "I" => &iso,
+            "Iv" => &ivar,
+            "L" => &length,
+            "R" => &run,
+            "Te" => &tex,
+            "W" => &width,
+            "Wt" => &wht,
+            _ => return 0.0,
+        };
+        match stat {
+            "mean" => mean_of(values),
+            "std" => std_of(values),
+            "min" => min_of(values),
+            "max" => max_of(values),
+            _ => 0.0,
+        }
+    };
+    let mut features = [0.0f32; 47];
+    for (index, name) in model::FEATURE_NAMES.iter().enumerate() {
+        features[index] = lookup(name) as f32;
+    }
+    features
 }
 
 #[cfg(test)]
@@ -943,188 +1751,243 @@ mod tests {
     use super::*;
 
     #[test]
-    fn crossing_strip_does_not_hide_an_overlap() {
-        let mut strips = vec![vec![0, 1, 2, 3, 4], vec![0, 1, 5, 6, 7], vec![0, 1, 5, 8, 9]];
-        for _ in 0..3 {
-            let mut groups = merge_strips(&strips, 10);
-            groups.sort();
-            assert_eq!(groups, [vec![0, 1, 2, 3, 4], vec![0, 1, 5, 6, 7, 8, 9]]);
-            strips.rotate_left(1);
-        }
+    fn merge_keeps_disjoint_strips_and_unions_shared_pixels() {
+        let strips = vec![vec![0, 1, 2], vec![3, 4], vec![2, 5]];
+        let groups = merge_strips(&strips, 8);
+        assert_eq!(groups.len(), 2);
     }
 
     #[test]
-    fn intervening_bar_is_checked_against_the_mean_axis() {
-        let bar = |y, degrees: f64| Bar {
-            centre: [100.0, y],
-            axis: [degrees.to_radians().cos(), degrees.to_radians().sin()],
-            width: 10.0,
-            length: 160.0,
-            pixels: Vec::new(),
-        };
-        let bars = [bar(20.0, -5.0), bar(80.0, 5.0), bar(50.0, 11.0)];
-        assert!(!neighbours(&bars, 0, 1));
-        assert!(!neighbours(&bars, 1, 0));
-    }
-
-    const WIDTH: u32 = 640;
-    const HEIGHT: u32 = 900;
-
-    /// A painted white stroke: its centre, size and tilt.
-    struct Stroke {
-        x: f64,
-        y: f64,
-        length: f64,
-        thickness: f64,
-        degrees: f64,
-    }
-
-    impl Stroke {
-        /// Position of a pixel relative to the stroke: along it, across it.
-        fn relative(&self, x: u32, y: u32) -> (f64, f64) {
-            let (sin, cos) = self.degrees.to_radians().sin_cos();
-            let (dx, dy) = (f64::from(x) - self.x, f64::from(y) - self.y);
-            (dx * cos + dy * sin, -dx * sin + dy * cos)
-        }
-    }
-
-    fn paper() -> RgbImage {
-        RgbImage::from_pixel(WIDTH, HEIGHT, Rgb([255; 3]))
-    }
-
-    fn solid_ink(image: &mut RgbImage, left: u32, top: u32, right: u32, bottom: u32) {
-        for y in top..bottom {
-            for x in left..right {
-                image.put_pixel(x, y, Rgb([0; 3]));
-            }
-        }
-    }
-
-    /// Halftone dots: 2 x 2 ink on a 3 px grid.
-    fn tone(image: &mut RgbImage, left: u32, top: u32, right: u32, bottom: u32) {
-        for y in top..bottom {
-            for x in left..right {
-                if x % 3 < 2 && y % 3 < 2 {
-                    image.put_pixel(x, y, Rgb([0; 3]));
-                }
-            }
-        }
-    }
-
-    fn paint(image: &mut RgbImage, stroke: &Stroke) {
-        for y in 0..HEIGHT {
-            for x in 0..WIDTH {
-                let (along, across) = stroke.relative(x, y);
-                if along.abs() <= stroke.length / 2.0 && across.abs() <= stroke.thickness / 2.0 {
-                    image.put_pixel(x, y, Rgb([255; 3]));
-                }
-            }
-        }
-    }
-
-    /// Halftone with `count` tilted white strokes 60 px apart across it.
-    fn ladder(count: usize) -> (RgbImage, Vec<Stroke>) {
-        let mut image = paper();
-        tone(&mut image, 120, 200, 520, 700);
-        let tilts = [0.0, 5.0, -4.0];
-        let strokes: Vec<Stroke> = (0..count)
-            .map(|index| Stroke {
-                x: 320.0,
-                y: 450.0 + 60.0 * (index as f64 - (count as f64 - 1.0) / 2.0),
-                length: 160.0,
-                thickness: 10.0,
-                degrees: tilts[index % tilts.len()],
-            })
-            .collect();
-        for stroke in &strokes {
-            paint(&mut image, stroke);
-        }
-        (image, strokes)
-    }
-
-    fn marked(mask: &GrayImage) -> usize {
-        mask.pixels().filter(|pixel| pixel.0[0] > 0).count()
-    }
-
-    #[test]
-    fn a_stack_of_white_strokes_across_tone_is_marked_and_nothing_else() {
-        let (image, strokes) = ladder(3);
+    fn blank_page_has_empty_mask() {
+        let image = RgbImage::from_pixel(120, 160, Rgb([255; 3]));
         let mask = white_bar_mask(&image);
-        assert_eq!(mask.dimensions(), image.dimensions());
+        assert!(mask.pixels().all(|pixel| pixel.0[0] == 0));
+    }
 
-        for stroke in &strokes {
-            let (mut core, mut hit) = (0usize, 0usize);
-            for y in 0..HEIGHT {
-                for x in 0..WIDTH {
-                    let (along, across) = stroke.relative(x, y);
-                    if along.abs() <= stroke.length / 2.0 - 20.0 && across.abs() <= 2.0 {
-                        core += 1;
-                        hit += usize::from(mask.get_pixel(x, y).0[0] > 0);
-                    }
+    fn toned_page(width: u32, height: u32) -> RgbImage {
+        RgbImage::from_fn(width, height, |x, y| {
+            let state = (y * width + x + 1)
+                .wrapping_mul(747_796_405)
+                .wrapping_add(2_891_336_453);
+            let word = ((state >> ((state >> 28) + 4)) ^ state).wrapping_mul(277_803_737);
+            let tone = if ((word >> 22) ^ word) & 1 == 0 {
+                100
+            } else {
+                230
+            };
+            Rgb([tone; 3])
+        })
+    }
+
+    #[test]
+    fn tone_without_white_strokes_has_empty_mask() {
+        let mask = white_bar_mask(&toned_page(480, 640));
+        assert!(mask.pixels().all(|pixel| pixel.0[0] == 0));
+    }
+
+    fn paint_strokes(image: &mut RgbImage, rows: &[u32]) -> GrayImage {
+        let mut truth = GrayImage::new(image.width(), image.height());
+        for &top in rows {
+            for y in top..top + 12 {
+                for x in 250..410 {
+                    image.put_pixel(x, y, Rgb([255; 3]));
+                    truth.put_pixel(x, y, image::Luma([255]));
                 }
             }
-            assert!(hit * 10 >= core * 9, "{hit} of {core} stroke pixels marked");
         }
+        truth
+    }
 
-        for (x, y, pixel) in mask.enumerate_pixels() {
-            if pixel.0[0] == 0 {
-                continue;
+    fn assert_coverage_and_precision(image: &RgbImage, truth: &GrayImage) -> GrayImage {
+        let mask = white_bar_mask(image);
+        let allowed = dilate(truth, Norm::LInf, 1);
+        for (index, ((&actual, &required), &allowed)) in mask
+            .as_raw()
+            .iter()
+            .zip(truth.as_raw())
+            .zip(allowed.as_raw())
+            .enumerate()
+        {
+            assert!(required == 0 || actual != 0, "miss at pixel {index}");
+            assert!(actual == 0 || allowed != 0, "overgrowth at pixel {index}");
+        }
+        mask
+    }
+
+    #[test]
+    fn narrow_gaps_retain_strokes_and_visible_separators() {
+        for gap in [2, 4, 18] {
+            let mut image = toned_page(720, 960);
+            let rows: Vec<_> = (0..4).map(|bar| 350 + bar * (12 + gap)).collect();
+            let truth = paint_strokes(&mut image, &rows);
+            let mask = assert_coverage_and_precision(&image, &truth);
+            for &top in &rows[..3] {
+                for x in 250..410 {
+                    let clear = (top + 12..top + 12 + gap)
+                        .filter(|&y| mask.get_pixel(x, y).0[0] == 0)
+                        .count();
+                    assert!(clear >= 2, "closed {gap}px gap at x={x}");
+                }
             }
-            let near = strokes.iter().any(|stroke| {
-                let (along, across) = stroke.relative(x, y);
-                let gap_along = (along.abs() - stroke.length / 2.0).max(0.0);
-                let gap_across = (across.abs() - stroke.thickness / 2.0).max(0.0);
-                gap_along.hypot(gap_across) <= 4.0
+        }
+    }
+
+    #[test]
+    fn pale_paper_variation_is_not_solid_off_white_paint() {
+        let mut image = toned_page(720, 960);
+        let truth = paint_strokes(&mut image, &[350, 380, 410, 440]);
+        for (x, y, p) in image.enumerate_pixels_mut() {
+            if truth[(x, y)][0] != 0 {
+                *p = Rgb([236 + ((x + y) % 10) as u8; 3]);
+            }
+        }
+        assert!(white_bar_mask(&image).iter().all(|&v| v == 0));
+        for (x, y, p) in image.enumerate_pixels_mut() {
+            if truth[(x, y)][0] != 0 {
+                *p = Rgb([240; 3]);
+            }
+        }
+        assert_coverage_and_precision(&image, &truth);
+    }
+
+    #[test]
+    fn clipped_strokes_extend_only_an_independently_accepted_stack() {
+        for rows in [[0, 30, 60, 90], [858, 888, 918, 948]] {
+            let mut image = toned_page(720, 960);
+            let truth = paint_strokes(&mut image, &rows);
+            assert_coverage_and_precision(&image, &truth);
+        }
+    }
+
+    #[test]
+    fn an_edge_stroke_cannot_supply_the_third_classifier_vote() {
+        for rows in [vec![0], vec![0, 30, 60], vec![888, 918, 948]] {
+            let mut image = toned_page(720, 960);
+            paint_strokes(&mut image, &rows);
+            let mask = white_bar_mask(&image);
+            assert!(mask.pixels().all(|pixel| pixel.0[0] == 0));
+        }
+    }
+
+    #[test]
+    fn uniform_background_rules_are_not_strokes() {
+        for tone in [100, 180] {
+            let mut image = RgbImage::from_pixel(720, 960, Rgb([tone; 3]));
+            paint_strokes(&mut image, &[0, 30, 60, 90]);
+            let mask = white_bar_mask(&image);
+            assert!(mask.pixels().all(|pixel| pixel.0[0] == 0));
+        }
+    }
+
+    #[test]
+    fn midtone_shading_does_not_hide_strokes_across_ink() {
+        let mut image = RgbImage::from_fn(480, 624, |x, y| {
+            let shade = if (2 * x + y) % 17 < 3 { 96 } else { 185 };
+            Rgb([shade; 3])
+        });
+        let truth = paint_strokes(&mut image, &[270, 290, 310, 330]);
+        assert_coverage_and_precision(&image, &truth);
+    }
+
+    #[test]
+    fn an_accepted_stack_does_not_authorize_an_irregular_edge_stroke() {
+        let mut image = toned_page(720, 960);
+        let truth = paint_strokes(&mut image, &[50, 80, 110]);
+        paint_strokes(&mut image, &[0]);
+        assert_coverage_and_precision(&image, &truth);
+    }
+
+    #[test]
+    fn solid_hatching_on_paper_is_not_white_paint() {
+        for paper in [240, 255] {
+            let image = RgbImage::from_fn(640, 800, |x, y| {
+                let ink = (240..=400).contains(&x)
+                    && (280..=435).contains(&y)
+                    && (y - 280) % 28 < 16;
+                Rgb([if ink { 125 } else { paper }; 3])
             });
-            assert!(near, "stray mask pixel at ({x}, {y})");
+            assert!(white_bar_mask(&image).iter().all(|&value| value == 0));
         }
     }
 
     #[test]
-    fn two_strokes_are_not_a_stack() {
-        let (image, _) = ladder(2);
-        assert_eq!(marked(&white_bar_mask(&image)), 0);
+    fn thin_tilted_strokes_and_five_pixel_gaps_interrupt_analytic_ink() {
+        for (thickness, gap, degrees) in [(5.0, 18.0, 12.0f64), (10.0, 5.0, 0.0)] {
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            let mut image = RgbImage::from_fn(640, 800, |x, y| {
+                let tone = if (x + y) % 11 < 2 {
+                    82
+                } else if (x + 800 - y) % 17 == 0 {
+                    143
+                } else {
+                    216
+                };
+                Rgb([tone; 3])
+            });
+            let mut truth = GrayImage::new(640, 800);
+            for (x, y, pixel) in image.enumerate_pixels_mut() {
+                let (dx, dy) = (x as f64 - 320.0, y as f64 - 365.0);
+                let along = dx * cos + dy * sin;
+                let across = -dx * sin + dy * cos;
+                if along.abs() <= 77.0
+                    && (0..4).any(|bar| {
+                        (across - (bar as f64 - 1.5) * (thickness + gap)).abs()
+                            <= 0.5 * thickness
+                    })
+                {
+                    *pixel = Rgb([255; 3]);
+                    truth.put_pixel(x, y, image::Luma([255]));
+                }
+            }
+            let mask = white_bar_mask(&image);
+            let expected = truth.iter().filter(|&&value| value != 0).count();
+            let covered = mask
+                .iter()
+                .zip(truth.iter())
+                .filter(|&(actual, required)| *actual != 0 && *required != 0)
+                .count();
+            assert!(
+                covered * 100 >= expected * 95,
+                "missed {degrees} degree strokes"
+            );
+            let allowed = dilate(&truth, Norm::LInf, 1);
+            assert!(
+                mask.iter()
+                    .zip(allowed.iter())
+                    .all(|(&actual, &allowed)| actual == 0 || allowed != 0)
+            );
+        }
     }
 
     #[test]
-    fn bubbles_gutters_and_lettering_rows_are_left_alone() {
-        // Two toned panels with borders and a gutter, and an outlined bubble.
-        let mut panels = paper();
-        for (top, bottom) in [(20, 24), (400, 404), (440, 444), (880, 884)] {
-            solid_ink(&mut panels, 20, top, 620, bottom);
-        }
-        tone(&mut panels, 30, 30, 610, 390);
-        tone(&mut panels, 30, 452, 610, 870);
-        for y in 90..310 {
-            for x in 200..440 {
-                let (dx, dy) = ((f64::from(x) - 320.0) / 90.0, (f64::from(y) - 200.0) / 60.0);
-                let radius = dx * dx + dy * dy;
-                if (1.0..1.07).contains(&radius) {
-                    panels.put_pixel(x, y, Rgb([0; 3]));
-                } else if radius < 1.0 {
-                    panels.put_pixel(x, y, Rgb([255; 3]));
+    fn solid_stacks_keep_exact_edges_even_on_light_paper() {
+        let mut image = toned_page(480, 640);
+        let mut strokes = GrayImage::new(480, 640);
+        for bar in 0..4 {
+            for y in 220 + bar * 30..232 + bar * 30 {
+                for x in 150..270 {
+                    image.put_pixel(x, y, Rgb([255; 3]));
+                    strokes.put_pixel(x, y, image::Luma([255]));
                 }
             }
         }
-        assert_eq!(marked(&white_bar_mask(&panels)), 0);
-
-        // Eight rows of glyph-sized ink blocks on a 30 px pitch.
-        let mut lettering = paper();
-        for row in 0..8 {
-            for column in (200..400).step_by(18) {
-                let top = 200 + row * 30;
-                solid_ink(&mut lettering, column, top, column + 12, top + 18);
+        assert_eq!(white_bar_mask(&image), strokes);
+        for pixel in image.pixels_mut() {
+            if pixel[0] == 230 {
+                *pixel = Rgb([249; 3]);
             }
         }
-        assert_eq!(marked(&white_bar_mask(&lettering)), 0);
+        assert_eq!(white_bar_mask(&image), strokes);
     }
 
     #[test]
-    fn blank_and_tiny_pages_have_empty_masks() {
-        assert_eq!(marked(&white_bar_mask(&paper())), 0);
-        let tiny = RgbImage::from_pixel(30, 20, Rgb([255; 3]));
-        let mask = white_bar_mask(&tiny);
-        assert_eq!(mask.dimensions(), (30, 20));
-        assert_eq!(marked(&mask), 0);
+    fn interiors_of_repeated_frames_are_not_painted_strokes() {
+        let image = RgbImage::from_fn(480, 480, |x, y| {
+            let frame = (50..426).contains(&x) && (100..341).contains(&y)
+                && (x - 50) % 65 < 51
+                && (!(5..46).contains(&((x - 50) % 65)) || !(105..336).contains(&y));
+            Rgb([if frame { 40 } else { 242 }; 3])
+        });
+        assert!(white_bar_mask(&image).iter().all(|&v| v == 0));
     }
 }

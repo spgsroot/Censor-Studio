@@ -65,7 +65,12 @@ fn pad_mosaic(mask: &GrayImage, grow: u32, blur: f32) -> GrayImage {
             continue;
         }
         let bbox = stats.bbox();
-        // Mosaic boundaries are already padded by half a tile.
+        // A solid grid already has a closed contour. Only irregular vertex
+        // masks need an allowance for incomplete cells.
+        if stats.area == bbox.area() {
+            small[label] = Some((bbox, 0, 0.0));
+            continue;
+        }
         let limit = bbox.width.min(bbox.height) as f32 / 14.0;
         let radius = grow.min((limit.round() as u32).max(1));
         let sigma = blur.min((limit / 3.0).max(0.5));
@@ -95,6 +100,14 @@ fn pad_mosaic(mask: &GrayImage, grow: u32, blur: f32) -> GrayImage {
     // selected label is dilated, and shared pixels take the larger opacity.
     for (label, params) in small.into_iter().enumerate() {
         let Some((rect, radius, sigma)) = params else { continue };
+        if radius == 0 && sigma == 0.0 {
+            let stride = mask.width() as usize;
+            for y in rect.y..rect.bottom() {
+                let start = y as usize * stride + rect.x as usize;
+                out.as_mut()[start..start + rect.width as usize].fill(255);
+            }
+            continue;
+        }
         let crop = GrayImage::from_fn(rect.width, rect.height, |x, y| {
             let (x, y) = (x + rect.x, y + rect.y);
             if labels.get_pixel(x, y)[0] as usize == label {
@@ -482,6 +495,23 @@ mod tests {
         assert_eq!(&adaptive.as_raw()[130 * 256..], &layers.dark.as_raw()[130 * 256..]);
         assert_eq!(postprocess_adaptive(&layers, 0, 0.0), layers.mask);
         assert_eq!(postprocess_adaptive(&layers, 1, 0.0)[(80, 149)][0], 0);
+    }
+
+    #[test]
+    fn adaptive_padding_keeps_a_solid_grid_tight_beside_an_incomplete_grid() {
+        let mask = GrayImage::from_fn(480, 256, |x, y| {
+            let grid = (32..192).contains(&x) && (48..208).contains(&y);
+            let partial = (260..460).contains(&x) && (28..228).contains(&y) && x + y < 620;
+            Luma([if grid || partial { 255 } else { 0 }])
+        });
+        let adaptive = pad_mosaic(&mask, 12, 4.0);
+        for y in 0..256 {
+            for x in 0..220 {
+                assert_eq!(adaptive[(x, y)], mask[(x, y)]);
+            }
+        }
+        assert_ne!(adaptive[(259, 100)][0], 0);
+        assert_ne!(postprocess(&mask, 12, 4.0)[(31, 100)][0], 0);
     }
 
     #[test]

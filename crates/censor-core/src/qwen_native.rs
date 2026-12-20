@@ -82,6 +82,12 @@ fn extra_u32(extra: &serde_json::Map<String, Value>, key: &str, default: u32) ->
         .unwrap_or(default)
 }
 
+fn device(extra: &serde_json::Map<String, Value>) -> Option<String> {
+    extra_str(extra, &["device"])
+        .map(str::to_owned)
+        .or_else(|| env_nonempty("CENSOR_QWEN_DEVICE"))
+}
+
 fn env_nonempty(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
@@ -303,7 +309,7 @@ impl NativePaths {
             self.vae.display(),
             self.text_encoder.display(),
             self.vision.display(),
-            extra_str(extra, &["device"]).unwrap_or("auto"),
+            device(extra).as_deref().unwrap_or("auto"),
             extra_bool(extra, "int8", true),
             extra_bool(extra, "mmap", true),
         )
@@ -347,10 +353,7 @@ fn context_for(
             .vae(&paths.vae)
             .mmap(extra_bool(extra, "mmap", true))
             .int8(extra_bool(extra, "int8", true));
-        if let Some(device) = extra_str(extra, &["device"])
-            .map(str::to_owned)
-            .or_else(|| env_nonempty("CENSOR_QWEN_DEVICE"))
-        {
+        if let Some(device) = device(extra) {
             params = params.device(device);
         }
         let loaded = Context::load(&params)
@@ -363,6 +366,215 @@ fn context_for(
     }
     let cached = guard.as_ref().expect("context was just loaded");
     Ok((Arc::clone(&cached.context), cached.key.clone()))
+}
+
+/// Blocking setup check; caller holds MODEL_GATE and has not applied the new configuration.
+pub(crate) fn verify_context(extra: &serde_json::Map<String, Value>) -> Result<()> {
+    let paths = NativePaths::resolve(extra)?;
+    context_for(&paths, extra)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn check_install_hardware(extra: &serde_json::Map<String, Value>) -> Result<String> {
+    let hardware = windows_hardware::Cuda::probe()?;
+    let mut details = hardware.describe();
+    windows_hardware::describe_ram(&mut details);
+    let summary = details.into_iter().map(|(key, value)| format!("{key}: {value}"))
+        .collect::<Vec<_>>().join("; ");
+    hardware.check(extra).with_context(|| summary.clone())?;
+    Ok(summary)
+}
+
+#[cfg(windows)]
+pub(crate) fn cuda_device(requested: Option<i32>) -> Option<i32> {
+    windows_hardware::Cuda::probe().ok()?.compatible_device(requested)
+}
+
+#[cfg(windows)]
+mod windows_hardware {
+    use super::*;
+    use std::ffi::{CStr, c_char, c_void};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryExW(path: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+        fn FreeLibrary(module: *mut c_void) -> i32;
+        fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
+    }
+
+    #[repr(C)]
+    struct MemoryStatus {
+        length: u32,
+        load: u32,
+        total_physical: u64,
+        available_physical: u64,
+        total_page_file: u64,
+        available_page_file: u64,
+        total_virtual: u64,
+        available_virtual: u64,
+        available_extended_virtual: u64,
+    }
+
+    struct Driver(*mut c_void);
+    impl Drop for Driver {
+        fn drop(&mut self) {
+            unsafe { FreeLibrary(self.0) };
+        }
+    }
+
+    struct Gpu {
+        ordinal: i32,
+        name: String,
+        capability: (i32, i32),
+        memory: Option<usize>,
+    }
+
+    pub(super) struct Cuda {
+        version: i32,
+        gpus: Vec<Gpu>,
+    }
+
+    fn status(code: i32, operation: &str) -> Result<()> {
+        ensure!(
+            code == 0,
+            tf!("NVIDIA driver check failed ({operation}, CUDA error {code}). Install a CUDA 13-compatible NVIDIA driver and restart the app. Qwen is optional.",
+                "Ошибка проверки NVIDIA ({operation}, код CUDA {code}). Установите драйвер NVIDIA для CUDA 13 и перезапустите приложение. Qwen необязателен.")
+        );
+        Ok(())
+    }
+
+    impl Cuda {
+        pub(super) fn probe() -> Result<Self> {
+            let name: Vec<u16> = "nvcuda.dll".encode_utf16().chain([0]).collect();
+            // Only the installed driver in System32, never a DLL from the model folder.
+            let driver = Driver(unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), 0x800) });
+            ensure!(
+                !driver.0.is_null(),
+                tr!("NVIDIA driver not found. This Windows Qwen runtime requires an NVIDIA GPU and a CUDA 13-compatible driver. Install the driver, or use detection without Qwen.",
+                    "Драйвер NVIDIA не найден. Для этого Windows-runtime Qwen нужны видеокарта NVIDIA и драйвер для CUDA 13. Установите драйвер или используйте детекцию без Qwen.")
+            );
+            macro_rules! function {
+                ($name:literal, $signature:ty) => {{
+                    let symbol = unsafe { GetProcAddress(driver.0, $name.as_ptr()) };
+                    ensure!(!symbol.is_null(), tr!(
+                        "The NVIDIA driver is incomplete. Reinstall a CUDA 13-compatible driver.",
+                        "Драйвер NVIDIA установлен не полностью. Переустановите драйвер для CUDA 13."
+                    ));
+                    unsafe { std::mem::transmute::<*mut c_void, $signature>(symbol) }
+                }};
+            }
+            let version = function!(c"cuDriverGetVersion", unsafe extern "system" fn(*mut i32) -> i32);
+            let init = function!(c"cuInit", unsafe extern "system" fn(u32) -> i32);
+            let count = function!(c"cuDeviceGetCount", unsafe extern "system" fn(*mut i32) -> i32);
+            let get = function!(c"cuDeviceGet", unsafe extern "system" fn(*mut i32, i32) -> i32);
+            let attribute = function!(c"cuDeviceGetAttribute", unsafe extern "system" fn(*mut i32, i32, i32) -> i32);
+            let name = function!(c"cuDeviceGetName", unsafe extern "system" fn(*mut c_char, i32, i32) -> i32);
+            let memory = function!(c"cuDeviceTotalMem_v2", unsafe extern "system" fn(*mut usize, i32) -> i32);
+            let mut driver_version = 0;
+            status(unsafe { version(&mut driver_version) }, "cuDriverGetVersion")?;
+            status(unsafe { init(0) }, "cuInit")?;
+            let mut number = 0;
+            status(unsafe { count(&mut number) }, "cuDeviceGetCount")?;
+            let mut gpus = Vec::new();
+            for ordinal in 0..number {
+                let mut device = 0;
+                status(unsafe { get(&mut device, ordinal) }, "cuDeviceGet")?;
+                let (mut major, mut minor) = (0, 0);
+                status(unsafe { attribute(&mut major, 75, device) }, "compute capability")?;
+                status(unsafe { attribute(&mut minor, 76, device) }, "compute capability")?;
+                let mut label = [0_i8; 256];
+                let label = if unsafe { name(label.as_mut_ptr(), label.len() as i32, device) } == 0 {
+                    unsafe { CStr::from_ptr(label.as_ptr()) }.to_string_lossy().into_owned()
+                } else {
+                    format!("CUDA{ordinal}")
+                };
+                let mut bytes = 0;
+                let memory = (unsafe { memory(&mut bytes, device) } == 0).then_some(bytes);
+                gpus.push(Gpu { ordinal, name: label, capability: (major, minor), memory });
+            }
+            Ok(Self { version: driver_version, gpus })
+        }
+
+        pub(super) fn compatible_device(&self, requested: Option<i32>) -> Option<i32> {
+            self.gpus.iter().find(|gpu| {
+                self.version >= 13000 && gpu.capability >= (7, 5)
+                    && requested.is_none_or(|id| id == gpu.ordinal)
+            }).map(|gpu| gpu.ordinal)
+        }
+
+        pub(super) fn check(&self, extra: &serde_json::Map<String, Value>) -> Result<()> {
+            ensure!(
+                self.version >= 13000,
+                tr!("The NVIDIA driver does not support CUDA 13. Update it before downloading Qwen, then restart the app.",
+                    "Драйвер NVIDIA не поддерживает CUDA 13. Обновите его до загрузки Qwen и перезапустите приложение.")
+            );
+            let selected = device(extra).and_then(|value| {
+                value.to_ascii_uppercase().strip_prefix("CUDA").and_then(|n| n.parse::<i32>().ok())
+            });
+            // CUDA 13 dropped pre-Turing GPUs; VRAM capacity is not a fixed model requirement.
+            ensure!(
+                self.compatible_device(selected).is_some(),
+                tr!("No compatible NVIDIA GPU was found for the selected device. The CUDA 13 runtime requires compute capability 7.5 or newer (Turing+). Check the device setting, or use detection without Qwen.",
+                    "Для выбранного device не найдена совместимая NVIDIA GPU. Runtime CUDA 13 требует compute capability 7.5 или новее (Turing+). Проверьте device или используйте детекцию без Qwen.")
+            );
+            Ok(())
+        }
+
+        pub(super) fn describe(&self) -> BTreeMap<String, String> {
+            let mut out = BTreeMap::new();
+            out.insert("cuda_driver_api".into(), format!("{}.{}", self.version / 1000, (self.version % 1000) / 10));
+            for gpu in &self.gpus {
+                let mut description = format!("{}; compute {}.{}", gpu.name, gpu.capability.0, gpu.capability.1);
+                if let Some(bytes) = gpu.memory {
+                    description.push_str(&format!("; VRAM {:.2} GiB", bytes as f64 / 1073741824.0));
+                }
+                out.insert(format!("gpu_cuda{}", gpu.ordinal), description);
+            }
+            out
+        }
+    }
+
+    pub(super) fn describe_ram(out: &mut BTreeMap<String, String>) {
+        let mut status: MemoryStatus = unsafe { std::mem::zeroed() };
+        status.length = std::mem::size_of::<MemoryStatus>() as u32;
+        if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
+            out.insert("ram".into(), tf!(
+                "{:.2} GiB available / {:.2} GiB total",
+                "{:.2} ГиБ доступно / {:.2} ГиБ всего",
+                status.available_physical as f64 / 1073741824.0,
+                status.total_physical as f64 / 1073741824.0
+            ));
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn compatibility_checks_driver_architecture_and_selected_gpu_not_vram() {
+            let extra = serde_json::json!({"device":"CUDA1"});
+            let mut hardware = Cuda {
+                version: 13000,
+                gpus: vec![
+                    Gpu { ordinal: 0, name: "old".into(), capability: (7, 0), memory: Some(32 << 30) },
+                    Gpu { ordinal: 1, name: "new".into(), capability: (7, 5), memory: Some(4 << 30) },
+                ],
+            };
+            assert!(hardware.check(extra.as_object().unwrap()).is_ok());
+            assert_eq!(hardware.compatible_device(None), Some(1));
+            assert_eq!(hardware.compatible_device(Some(0)), None);
+            assert_eq!(hardware.compatible_device(Some(2)), None);
+            assert!(hardware.check(serde_json::json!({"device":"CUDA0"}).as_object().unwrap()).is_err());
+            hardware.version = 12090;
+            assert!(hardware.check(extra.as_object().unwrap()).is_err());
+            hardware.version = 13000;
+            hardware.gpus.clear();
+            assert!(hardware.check(extra.as_object().unwrap()).is_err());
+        }
+    }
 }
 
 /// `QwenImage21Pipeline` dimensions: fit the target area to the reference's
@@ -505,6 +717,27 @@ pub fn generate(request: NativeRequest) -> Result<RgbImage> {
         "native Qwen-Image 2.1 Uncensored generation finished"
     );
     Ok(output)
+}
+
+/// Probe the driver only for diagnostics, not on every refresh of the offline UI.
+pub(crate) fn diagnostics(extra: &serde_json::Map<String, Value>) -> BTreeMap<String, String> {
+    let mut out = describe_paths(extra);
+    #[cfg(windows)]
+    {
+        windows_hardware::describe_ram(&mut out);
+        match windows_hardware::Cuda::probe() {
+            Ok(hardware) => {
+                out.extend(hardware.describe());
+                if let Err(error) = hardware.check(extra) {
+                    out.insert("cuda_error".into(), format!("{error:#}"));
+                }
+            }
+            Err(error) => {
+                out.insert("cuda_error".into(), format!("{error:#}"));
+            }
+        }
+    }
+    out
 }
 
 /// Human-readable summary of where the native assets were resolved from.

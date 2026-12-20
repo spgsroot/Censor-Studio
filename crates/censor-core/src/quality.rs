@@ -141,7 +141,7 @@ pub(crate) fn audit_profile(detectors: &[String]) -> Result<String> {
         )
     });
     // Increment the policy revision when changing QA between releases.
-    let key = (1, env!("CARGO_PKG_VERSION"), auto, note, files, worker);
+    let key = (2, env!("CARGO_PKG_VERSION"), auto, note, files, worker);
     Ok(crate::versions::hash(&serde_json::to_vec(&key)?))
 }
 

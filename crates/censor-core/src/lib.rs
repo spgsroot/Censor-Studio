@@ -22,6 +22,7 @@ mod mask_guard;
 pub mod mcp;
 pub mod media;
 pub mod model_pack;
+mod onnx;
 pub mod plan;
 pub mod prompt;
 pub mod quality;

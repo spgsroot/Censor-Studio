@@ -11,6 +11,62 @@ use crate::{
 
 pub const SIDECAR_VERSION: u32 = 1;
 
+/// Exact persisted annotation inputs, including absence. Timestamps can miss
+/// multiple edits in one second or restored files with old modification times.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct AnnotationState {
+    sidecar: Option<[u8; 32]>,
+    mask: Option<[u8; 32]>,
+}
+
+impl AnnotationState {
+    pub(crate) fn read(source: &Path) -> Result<Self> {
+        Ok(Self {
+            sidecar: file_stamp(&sidecar_path(source))?,
+            mask: file_stamp(&mask_path(source))?,
+        })
+    }
+}
+
+pub(crate) fn file_stamp(path: &Path) -> Result<Option<[u8; 32]>> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("cannot read {}", path.display())),
+    };
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 16384];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            return Ok(Some(hash.finalize().into()));
+        }
+        hash.update(&buffer[..n]);
+    }
+}
+
+/// Cooperative cross-process commit lock. Keep the file: unlinking it would
+/// let another process lock a different inode while an earlier guard is alive.
+pub(crate) fn lock_annotations(source: &Path) -> Result<std::fs::File> {
+    let path = sidecar_path(source).with_extension("json.lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("cannot open annotation lock {}", path.display()))?;
+    file.try_lock().with_context(|| {
+        format!(
+            "annotations for {} are busy in another instance; retry, then reimport with add_media if stale",
+            source.display()
+        )
+    })?;
+    Ok(file)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Sidecar {
     pub version: u32,
@@ -144,4 +200,45 @@ pub fn clamp_bbox(bbox: BBox, width: u32, height: u32) -> BBox {
 /// Creates a manual/empty region entry helpful for tests and MCP clients.
 pub fn manual_region(kind: RegionKind, bbox: BBox) -> Region {
     Region::new(kind, bbox)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn annotation_locks_are_exclusive_per_sidecar_and_release_on_drop() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("page.png");
+        let other = dir.path().join("other.png");
+        let first = lock_annotations(&source)?;
+        assert!(lock_annotations(&source).is_err());
+        let unrelated = lock_annotations(&other)?;
+        drop(first);
+        let reopened = lock_annotations(&source)?;
+        assert!(lock_annotations(&source).is_err());
+        drop((reopened, unrelated));
+        assert!(lock_annotations(&source).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn annotation_state_detects_creation_replacement_and_deletion_by_content() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("page.png");
+        let missing = AnnotationState::read(&source)?;
+        let sidecar = sidecar_path(&source);
+        std::fs::write(&sidecar, b"one")?;
+        let initial = AnnotationState::read(&source)?;
+        assert_ne!(initial, missing);
+        std::fs::write(&sidecar, b"two")?;
+        let replaced = AnnotationState::read(&source)?;
+        assert_ne!(initial, replaced);
+        std::fs::write(mask_path(&source), b"raw")?;
+        assert_ne!(replaced, AnnotationState::read(&source)?);
+        std::fs::remove_file(sidecar)?;
+        std::fs::remove_file(mask_path(&source))?;
+        assert_eq!(AnnotationState::read(&source)?, missing);
+        Ok(())
+    }
 }

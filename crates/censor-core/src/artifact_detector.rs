@@ -223,30 +223,28 @@ pub fn inspect(original: &RgbImage, result: &RgbImage, mask: &GrayImage) -> Resu
                                 ((a, c), (b, d))
                             };
                             samples.observe(result, mask, outer, inner);
-                            // A diagonal stroke may meet its continuation one pixel away.
-                            // Discount that match rather than flagging every slanted line.
-                            let imbalance = |im: &RgbImage| {
-                                let ga = diff(im[a], im[c]);
-                                let gb = diff(im[b], im[d]);
-                                let (low, high) = if ga > gb { (b, d) } else { (a, c) };
-                                let back = (low.0.wrapping_sub(dy), low.1.wrapping_sub(dx));
-                                let next = (high.0 + dy, high.1 + dx);
-                                let adjacent = |p: Point, q: Point| {
-                                    if p.0 < w && p.1 < h && mask[p][0] == mask[q][0] {
-                                        diff(im[p], im[q])
-                                    } else {
-                                        0.
-                                    }
-                                };
-                                let matched = ga
-                                    .min(gb)
-                                    .max(adjacent(back, low))
-                                    .max(adjacent(next, high));
-                                (ga.max(gb) - matched).max(0.)
-                            };
-                            let added = imbalance(result) - imbalance(original);
+                            let added = texture_excess(original, result, mask, outer, inner);
                             if added > 24. {
                                 texture.push(a, d, added);
+                                // The two edges of a cut stroke can straddle a tile
+                                // boundary. Count independent support one pixel deeper.
+                                let shift = |p: Point, q: Point| {
+                                    (p.0.wrapping_mul(2).wrapping_sub(q.0),
+                                     p.1.wrapping_mul(2).wrapping_sub(q.1))
+                                };
+                                let far = (shift(outer.0, inner.0), shift(outer.1, inner.1));
+                                let near = (shift(inner.0, outer.0), shift(inner.1, outer.1));
+                                let valid = |p: Point, inside| {
+                                    p.0 < w && p.1 < h && (mask[p][0] != 0) == inside
+                                };
+                                if valid(far.0, false) && valid(far.1, false)
+                                    && valid(near.0, true) && valid(near.1, true)
+                                {
+                                    let support = texture_excess(original, result, mask, far, near);
+                                    if support > 24. {
+                                        texture.push(a, d, support);
+                                    }
+                                }
                             }
                         }
                     }
@@ -282,12 +280,17 @@ pub fn inspect(original: &RgbImage, result: &RgbImage, mask: &GrayImage) -> Resu
                 let threshold = (run.sum / run.count as f64) as f32 * 0.55;
                 // If the same edge already runs into the unmasked context, it is
                 // probably a continued panel line, not a cut introduced by paste.
+                let reference = (result[point(lo, n)], result[point(lo, n + 1)]);
                 let extends = |i| {
-                    let a = point(i, n);
-                    let b = point(i, n + 1);
-                    mask[a][0] == 0
-                        && mask[b][0] == 0
-                        && diff(original[a], original[b]) >= threshold
+                    (n.saturating_sub(3)..=n.saturating_add(3).min(depth - 2)).any(|k| {
+                        let a = point(i, k);
+                        let b = point(i, k + 1);
+                        mask[a][0] == 0
+                            && mask[b][0] == 0
+                            && diff(original[a], original[b]) >= threshold
+                            && step_error(reference.0, reference.1, original[a], original[b])
+                                <= threshold.max(8.)
+                    })
                 };
                 if (lo.saturating_sub(8)..lo).filter(|&i| extends(i)).count() >= 5
                     || (hi + 1..(hi + 9).min(length))
@@ -381,13 +384,17 @@ fn edge_excess(
     a: Point,
     b: Point,
 ) -> f32 {
-    let excess = if (mask[a][0] == 0) != (mask[b][0] == 0) {
+    let boundary = (mask[a][0] == 0) != (mask[b][0] == 0);
+    let excess = if boundary {
         boundary_excess(original, result, mask, a, b)
     } else {
         diff(result[a], result[b]) - diff(original[a], original[b])
     };
     if excess <= 12. {
         return excess;
+    }
+    if boundary && continued_boundary_step(result, mask, a, b) {
+        return 0.;
     }
     let contrast = diff(original[a], original[b]);
     let tolerance = (contrast * 0.3).min(32.);
@@ -412,6 +419,98 @@ fn edge_excess(
         }
     }
     0.
+}
+
+// Match signed steps on both sides, not arbitrary nearby contrast. A contour
+// crossing a mask continues at shifted positions; a pasted edge does not.
+fn continued_boundary_step(im: &RgbImage, mask: &GrayImage, a: Point, b: Point) -> bool {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let tolerance = (diff(im[a], im[b]) * 0.35).max(8.);
+    let (mut inside, mut outside) = (false, false);
+    for normal in -3..=3 {
+        for tangent in -3..=3 {
+            let shift = |p: Point| {
+                (
+                    p.0.wrapping_add_signed(normal * dx as i32 + tangent * dy as i32),
+                    p.1.wrapping_add_signed(normal * dy as i32 + tangent * dx as i32),
+                )
+            };
+            let (p, q) = (shift(a), shift(b));
+            if p.0 >= im.width()
+                || p.1 >= im.height()
+                || q.0 >= im.width()
+                || q.1 >= im.height()
+                || (mask[p][0] != 0) != (mask[q][0] != 0)
+                || step_error(im[a], im[b], im[p], im[q]) > tolerance
+            {
+                continue;
+            }
+            if mask[p][0] != 0 {
+                inside = true;
+            } else {
+                outside = true;
+            }
+            if inside && outside {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Match signed tangential steps, allowing rasterized slopes to shift. Newly
+// exposed texture is not a break, but exterior lines must still continue inside.
+fn texture_excess(
+    original: &RgbImage,
+    result: &RgbImage,
+    mask: &GrayImage,
+    outer: (Point, Point),
+    inner: (Point, Point),
+) -> f32 {
+    let (dx, dy) = (inner.1.0 - inner.0.0, inner.1.1 - inner.0.1);
+    let mismatch = |im: &RgbImage, (a, b): (Point, Point), (c, d): (Point, Point)| {
+        let mut error = diff(im[a], im[b]);
+        for offset in -3..=3 {
+            if error == 0. {
+                break;
+            }
+            let shift = |p: Point| {
+                (
+                    p.0.wrapping_add_signed(offset * dx as i32),
+                    p.1.wrapping_add_signed(offset * dy as i32),
+                )
+            };
+            let (p, q) = (shift(c), shift(d));
+            if p.0 < im.width()
+                && p.1 < im.height()
+                && q.0 < im.width()
+                && q.1 < im.height()
+                && (mask[p][0] != 0) == (mask[c][0] != 0)
+                && (mask[q][0] != 0) == (mask[c][0] != 0)
+            {
+                error = error.min(step_error(im[a], im[b], im[p], im[q]));
+            }
+        }
+        error
+    };
+    let (c, d) = inner;
+    let shade = extreme(original[c]);
+    let occluded = shade != 0
+        && extreme(original[d]) == shade
+        && (diff(original[c], result[c]) > 20. || diff(original[d], result[d]) > 20.);
+    let mut added = 0_f32;
+    if diff(result[outer.0], result[outer.1]) > 24. {
+        added = mismatch(result, outer, inner)
+            - if occluded {
+                0.
+            } else {
+                mismatch(original, outer, inner)
+            };
+    }
+    if !occluded && diff(result[c], result[d]) > 24. {
+        added = added.max(mismatch(result, inner, outer) - mismatch(original, inner, outer));
+    }
+    added
 }
 
 // A solid prior occlusion can have a stronger edge than the seam replacing it.
@@ -470,23 +569,23 @@ fn residual_strokes(
             for j in t..t + rows {
                 for i in l..l + cols {
                     let p = (i, j);
-                    labels.push(if mask[p][0] == 0 {
-                        0
+                    let [r, g, b] = original[p].0;
+                    labels.push(if r.max(g).max(b) <= 48 {
+                        -1i8
+                    } else if r.min(g).min(b) >= 222 {
+                        1
                     } else {
-                        let [r, g, b] = original[p].0;
-                        if r.max(g).max(b) <= 48 {
-                            -1i8
-                        } else if r.min(g).min(b) >= 222 {
-                            1
-                        } else {
-                            0
-                        }
+                        0
                     });
                 }
             }
             for seed in 0..labels.len() {
                 let shade = labels[seed];
                 if shade == 0 {
+                    continue;
+                }
+                let p = (l + seed as u32 % cols, t + seed as u32 / cols);
+                if mask[p][0] == 0 {
                     continue;
                 }
                 labels[seed] = 0;
@@ -513,18 +612,26 @@ fn residual_strokes(
                 // rectangle of side s has variance (s² - 1) / 12.
                 let n = component.len() as f64;
                 let (mut cx, mut cy) = (0., 0.);
+                let mut covered = 0;
                 let mut hits = Evidence::default();
                 for &(i, j) in &component {
                     cx += i as f64;
                     cy += j as f64;
                     let p = (l + i, t + j);
-                    if diff(original[p], result[p]) <= 20. {
-                        hits.push(p, p, 0.);
+                    if mask[p][0] != 0 {
+                        covered += 1;
+                        if diff(original[p], result[p]) <= 20. {
+                            hits.push(p, p, 0.);
+                        }
                     }
+                }
+                // A thin mask can cut a bar-shaped slice out of protected ink.
+                if (covered as f64) < 0.8 * n {
+                    continue;
                 }
                 cx /= n;
                 cy /= n;
-                let survival = hits.count as f64 / n;
+                let survival = hits.count as f64 / covered as f64;
                 if survival < 0.8
                     || !(x..right).contains(&(l + cx as u32))
                     || !(y..bottom).contains(&(t + cy as u32))
@@ -812,6 +919,134 @@ mod tests {
     }
 
     #[test]
+    fn restored_contours_cross_many_thin_masks() {
+        for transpose in [false, true] {
+            let point = |x, y| if transpose { (y, x) } else { (x, y) };
+            let mut natural = RgbImage::new(192, 192);
+            let mut mask = GrayImage::new(192, 192);
+            for y in 0..192 {
+                for x in 0..192 {
+                    let p = point(x, y);
+                    natural[p] = Rgb([if (x + 3 * y) % 48 < 24 { 80 } else { 180 }; 3]);
+                    if (12..180).contains(&x) && (8..16).contains(&(y % 24)) {
+                        mask[p] = Luma([if x % 2 == 0 { 1 } else { 255 }]);
+                    }
+                }
+            }
+            let mut original = natural.clone();
+            for (x, y, p) in original.enumerate_pixels_mut() {
+                if mask[(x, y)][0] != 0 {
+                    *p = Rgb([0; 3]);
+                }
+            }
+            let report = inspect(&original, &natural, &mask).unwrap();
+            assert!(report.boundary_pairs > 1_000);
+            for kind in ["boundary_gradient", "texture_break", "straight_seam"] {
+                assert!(!has(&report, kind), "{transpose}: {kind}");
+            }
+        }
+    }
+
+    #[test]
+    fn occlusion_does_not_excuse_missing_or_reversed_contours() {
+        let (mut natural, mask) = scene();
+        for x in 0..96 {
+            for y in 28..40 {
+                natural[(x, y)] = Rgb([60; 3]);
+            }
+        }
+        let mut occluded = natural.clone();
+        let mut missing = natural.clone();
+        let mut reversed = natural.clone();
+        for (x, y, p) in occluded.enumerate_pixels_mut() {
+            if mask[(x, y)][0] != 0 {
+                *p = Rgb([0; 3]);
+                missing[(x, y)] = Rgb([180; 3]);
+                reversed[(x, y)] = Rgb([if (28..40).contains(&y) { 180 } else { 60 }; 3]);
+            }
+        }
+        assert!(has(
+            &inspect(&occluded, &missing, &mask).unwrap(),
+            "texture_break"
+        ));
+        assert!(has(
+            &inspect(&natural, &reversed, &mask).unwrap(),
+            "texture_break"
+        ));
+    }
+
+    #[test]
+    fn new_interior_texture_requires_a_visible_source_to_prove_a_break() {
+        let (flat, mask) = scene();
+        let mut textured = flat.clone();
+        let mut occluded = flat.clone();
+        for (x, y, p) in occluded.enumerate_pixels_mut() {
+            if mask[(x, y)][0] != 0 {
+                *p = Rgb([0; 3]);
+                if (28..40).contains(&y) {
+                    textured[(x, y)] = Rgb([60; 3]);
+                }
+            }
+        }
+        assert!(has(
+            &inspect(&flat, &textured, &mask).unwrap(),
+            "texture_break"
+        ));
+        assert!(!has(
+            &inspect(&occluded, &textured, &mask).unwrap(),
+            "texture_break"
+        ));
+    }
+
+    #[test]
+    fn restored_bent_contour_is_not_a_straight_seam() {
+        let mask = GrayImage::from_fn(96, 96, |x, y| {
+            Luma([u8::from((16..80).contains(&x) && (20..76).contains(&y))])
+        });
+        let natural = RgbImage::from_fn(96, 96, |x, y| {
+            let bend = (20u32.saturating_sub(y) + y.saturating_sub(75)).div_ceil(8);
+            Rgb([if x < 48 + bend { 180 } else { 80 }; 3])
+        });
+        let mut original = natural.clone();
+        for (x, y, p) in original.enumerate_pixels_mut() {
+            if mask[(x, y)][0] != 0 {
+                *p = Rgb([0; 3]);
+            }
+        }
+        assert!(!has(
+            &inspect(&original, &natural, &mask).unwrap(),
+            "straight_seam"
+        ));
+        let mut reversed_context = natural.clone();
+        for (x, y, p) in reversed_context.enumerate_pixels_mut() {
+            if mask[(x, y)][0] == 0 {
+                *p = Rgb([if p[0] == 180 { 80 } else { 180 }; 3]);
+                original[(x, y)] = *p;
+            }
+        }
+        assert!(has(
+            &inspect(&original, &reversed_context, &mask).unwrap(),
+            "straight_seam"
+        ));
+    }
+
+    #[test]
+    fn flat_paste_after_occlusion_still_has_boundary_and_seam() {
+        let (_, mask) = scene();
+        let mut original = RgbImage::from_pixel(96, 80, Rgb([180; 3]));
+        let mut result = original.clone();
+        for (x, y, p) in original.enumerate_pixels_mut() {
+            if mask[(x, y)][0] != 0 {
+                *p = Rgb([0; 3]);
+                result[(x, y)] = Rgb([90; 3]);
+            }
+        }
+        let report = inspect(&original, &result, &mask).unwrap();
+        assert!(has(&report, "boundary_gradient"));
+        assert!(has(&report, "straight_seam"));
+    }
+
+    #[test]
     fn local_blur_reduces_sharpness() {
         let (flat, mask) = scene();
         let empty = inspect(&flat, &flat, &mask).unwrap().detail;
@@ -938,6 +1173,43 @@ mod tests {
             assert!(!has(
                 &inspect(before, after, &mask).unwrap(),
                 "residual_dark_stroke"
+            ));
+        }
+    }
+
+    #[test]
+    fn thin_masks_do_not_turn_protected_contours_into_residual_bars() {
+        for tone in [8, 252] {
+            let mut natural = RgbImage::from_pixel(256, 224, Rgb([135; 3]));
+            let mut mask = GrayImage::new(256, 224);
+            for row in 0..8 {
+                let top = 8 + row * 22;
+                for y in top..top + 8 {
+                    for x in 4..252 {
+                        natural[(x, y)] = Rgb([tone; 3]);
+                        if (64..128).contains(&x) && (top + 1..top + 7).contains(&y) {
+                            mask[(x, y)] = Luma([255]);
+                        }
+                    }
+                }
+            }
+            let report = inspect(&natural, &natural, &mask).unwrap();
+            assert!(!has(&report, "residual_dark_stroke"));
+            assert!(!has(&report, "residual_white_stroke"));
+            for y in 200..208 {
+                for x in 64..160 {
+                    natural[(x, y)] = Rgb([tone; 3]);
+                    mask[(x, y)] = Luma([255]);
+                }
+            }
+            let report = inspect(&natural, &natural, &mask).unwrap();
+            assert!(has(
+                &report,
+                if tone == 8 {
+                    "residual_dark_stroke"
+                } else {
+                    "residual_white_stroke"
+                }
             ));
         }
     }

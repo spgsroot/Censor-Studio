@@ -376,13 +376,22 @@ fn preload_diffusion_dll(dll: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Resolves the TorchScript Er0mangaSeg model path. Order:
-/// 1. configured path (file or directory containing model.pt)
-/// 2. `CENSOR_EROMANGA_MODEL`
-/// 3. `%LOCALAPPDATA%/koharu/packages/eromanga-seg/<revision>/model.pt`
-/// 4. any version under that package directory
-/// 5. `<exe_dir>/models/eromanga-seg/<revision>/model.pt`, `./models/...`
-/// 6. `%LOCALAPPDATA%/censor-studio/models/eromanga-seg/<revision>/model.pt`
+pub fn onnx_library() -> Option<PathBuf> {
+    let path = exe_dir()?.join("runtime").join(std::env::consts::DLL_PREFIX.to_owned()
+        + "onnxruntime" + std::env::consts::DLL_SUFFIX);
+    path.is_file().then_some(path)
+}
+
+pub fn lama_path() -> Option<PathBuf> {
+    let path = exe_dir()?.join("models/lama-manga.onnx");
+    path.is_file().then_some(path)
+}
+
+pub fn is_onnx(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("onnx"))
+}
+
+/// Explicit selections override the portable detector, then existing TorchScript caches.
 pub fn resolve_model_path(configured: Option<&Path>) -> Option<PathBuf> {
     let revision = crate::eromanga_seg::MODEL_REVISION;
     if let Some(path) = configured {
@@ -394,8 +403,12 @@ pub fn resolve_model_path(configured: Option<&Path>) -> Option<PathBuf> {
             None
         });
     }
-    if let Ok(value) = std::env::var("CENSOR_EROMANGA_MODEL") {
-        if let Some(path) = resolve_model_candidate(Path::new(&value)) {
+    if let Some(value) = std::env::var_os("CENSOR_EROMANGA_MODEL").filter(|v| !v.is_empty()) {
+        return resolve_model_candidate(Path::new(&value));
+    }
+    if let Some(dir) = exe_dir() {
+        let path = dir.join("models/eromanga-seg/model.onnx");
+        if path.is_file() {
             return Some(path);
         }
     }
@@ -430,10 +443,6 @@ fn resolve_model_candidate(path: &Path) -> Option<PathBuf> {
         return Some(path.to_path_buf());
     }
     if path.is_dir() {
-        let direct = path.join("model.pt");
-        if direct.is_file() {
-            return Some(direct);
-        }
         return find_model_recursive(path, 0, 4);
     }
     None
@@ -443,9 +452,11 @@ fn find_model_recursive(dir: &Path, depth: usize, max_depth: usize) -> Option<Pa
     if depth > max_depth || !dir.is_dir() {
         return None;
     }
-    let direct = dir.join("model.pt");
-    if direct.is_file() {
-        return Some(direct);
+    for name in ["model.onnx", "model.pt"] {
+        let direct = dir.join(name);
+        if direct.is_file() {
+            return Some(direct);
+        }
     }
     let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
         .ok()?

@@ -14,18 +14,20 @@ Download the matching `.tar.gz` above, check its SHA-256, extract it and open a 
 
 - **Linux**: built on Ubuntu 24.04, with X11 and Wayland. The GUI needs a desktop session, XKB, fontconfig, a Vulkan or OpenGL driver and a desktop portal for file dialogs. If `libxkbcommon-x11.so.0` is missing on Ubuntu, install `libxkbcommon-x11-0`.
 - **Mac**: Apple Silicon only. These are command-line executables, not a notarized `.app`. macOS may require approval in Privacy & Security. Only approve a verified download.
-- Both archives include heuristic detection, mask editing, mathematical QA and MCP, **not** CUDA, Torch, native diffusion or model weights. Choose `comfyui` or `command` in Settings for a separately configured backend, or `fill` for a non-generative preview. The Windows download wizard alone cannot enable native inference on Unix.
+- Both archives include built-in detection and **LaMa Manga**. Keep `models/` and `runtime/` beside the executables. No Torch, Python or separate model download is needed. Native Qwen is not bundled on Unix; `comfyui` and `command` require a separate backend.
 
 ## Quick start · Windows x64
 
 1. Extract **all** of `Censor-Studio-win64.zip` and open `censor-studio.exe`. No Rust, Python, Koharu or ComfyUI installation is needed for the portable app. The interface starts in English. Click **Русский** at the right of the tab bar to switch immediately; **English** switches back. The choice is saved in `%APPDATA%\censor-studio\language.txt`.
-2. For detection alone, open **Media**. For local generation, open **Inpaint model → Download and select**. This CUDA build requires an NVIDIA GPU and a CUDA 13-compatible driver. Allow **12.01 GB** of free space on NTFS for the five model files. GPU memory is a separate requirement. A successful file check does not guarantee that the model fits in VRAM.
+2. Open **Media**. New configurations use **LaMa Manga** offline. Existing configurations keep their selected backend; choose **Models → Use LaMa** to switch. LaMa Manga fills masked areas from the surrounding image, without prompts.
 3. Click **Files…** or **Folder…**, then **Detect**. Check **Overlay** and **Mask**. Disable false positives in **Regions** or use **+ Region** for missed areas. Select a region to adjust its prompt, seed or other settings and click **Apply**.
 4. Click **Inpaint**. Compare **Original** and **Result**. For a folder, use **Detect all**, review, then **Inpaint all**. The default destination is next to each original, with `_decensored` added to the filename. Use a fresh folder when experimenting; rerunning the GUI or CLI can replace earlier results.
 
+**Optional Qwen**: **Models → Download and select** checks the NVIDIA driver, GPU and NTFS destination before downloading up to **12.01 GB**. The app loads the context before switching models. Individual jobs can still exceed available memory. [Qwen Research License](https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE): research and evaluation only unless separately licensed.
+
 **Have a model already?** Select **Choose GGUF…** and point to the main ChatR Labs Omni `qwen-image-2.1-step90000-*.gguf` file, not an encoder or projector. The app searches for the LoRA, VAE, Qwen3-VL encoder and mmproj locally and in the Koharu cache. Missing companion files alone can take up to 7.54 GB. This is not a generic GGUF loader.
 
-Downloads start only on request. The default directory is `%LOCALAPPDATA%\censor-studio\models\qwen-2.1`. To resume, keep the `.part` files and select the same directory. The standard pack uses pinned Hugging Face revisions, sizes and SHA-256 digests. Alternate local quantizations get filename, size and header checks only. The portable ZIP does **not** include weights or Torch; CPU heuristics work without them.
+Qwen downloads start only on request. The default directory is `%LOCALAPPDATA%\censor-studio\models\qwen-2.1`. To resume, keep the `.part` files and select the same directory. The standard pack uses pinned Hugging Face revisions, sizes and SHA-256 digests. Alternate local quantizations get filename, size and header checks only.
 
 ## How a page is processed
 
@@ -138,9 +140,16 @@ Results can vary by hardware, model and detection mode. `output.format: "auto"` 
 
 ## Detection and generation
 
-- **Er0mangaSeg** is optional TorchScript segmentation. Configure `CENSOR_EROMANGA_MODEL` and `CENSOR_TORCH_DIR` or reuse the local Koharu cache. If unavailable, check the warning and review the heuristic result.
-- **Mosaics:** global and local grid pitches, flat-tile checks and matching edges on both axes. **Bars:** ink geometry, supported dark stroke width, connected V-shaped ends, and white strokes over 24 orientations. Text, patterns and thin linework can still fool the detector.
-- **Adaptive mask** preserves the detector's bar pixels without extra growth or blur. `--grow` and `--blur` are upper bounds for mosaics. Pass `--adaptive-mask false` for fixed margins. Manual regions survive redetection; automatic edits transfer only when type and box match exactly.
+**Acceleration** applies to LaMa Manga and optional ONNX detection. The built-in rules still run on CPU. In **Settings → Detector + LaMa**, use `auto` (default), `cpu`, `cuda` or `cuda:N`. CLI: `censor inpaint page.png --device auto --json` reports `onnx_provider`. A failed accelerator falls back to CPU.
+
+- **Windows and Linux x64:** `auto` tries NVIDIA CUDA first. CUDA 13 runtime libraries and cuDNN are bundled. Use a compatible driver and Turing or newer GPU. No CUDA Toolkit installation is needed.
+- **Apple Silicon (macOS arm64):** `auto` uses Core ML. macOS schedules supported operations on the GPU, Neural Engine or CPU. Core ML does not guarantee GPU-only execution. Use `--device cpu` to bypass it.
+
+The `lama` backend uses [Koharu's manga checkpoint](https://huggingface.co/mayocream/lama-manga) in a 512 × 512 ONNX graph. Censor Studio retains its own window planner. Review small details at 1:1.
+
+- **Er0mangaSeg** is optional. Public packages use built-in detection without shipping these weights. **Models → Select ONNX detector…** tests a trusted [compatible export](docs/releasing.md) on CPU before saving it. The portable path is `models/eromanga-seg/model.onnx`. An explicit detector path or `CENSOR_EROMANGA_MODEL` takes priority. Existing `.pt` files still require Koharu Torch. A failed selection leaves the built-in rules available.
+- **Mosaics:** repeated edges on both axes and flat tile interiors. **Bars:** the built-in detector also looks for intersecting and clipped solid black strokes on textured artwork. Text, patterns and thin linework can still fool it. `confidence` measures mask support, not the probability of censorship. Check the overlay and review pages with no hits.
+- **Adaptive mask** keeps the exact outlines of bars and solid rectangular mosaic masks. `--grow` and `--blur` limit the padding of irregular mosaic masks. Pass `--adaptive-mask false` for fixed margins. Manual regions survive redetection; automatic edits transfer only when type and box match exactly.
 - **Folder scans** exclude `*.censor-mask.png`, `*.censor-overlay.png`, `_decensored` and configured output suffixes, plus a nested output directory. If a genuine source matches one of these names, open that file explicitly.
 - **Inpainting** plans context windows around enabled regions, optionally merges compatible windows, then aligns, tone-matches and composites the result through the mask. `native` uses local Qwen-Image 2.1 via `stable-diffusion.cpp`. `fill` is a quick non-generative preview. `comfyui` uploads the window and mask to a configured service; `command` runs an external program. Use only trusted services, hooks and commands.
 
@@ -178,7 +187,12 @@ The local ledger in `%LOCALAPPDATA%\censor-studio\reviews` contains detector rep
 
 `mcp` starts stdio and waits for JSON-RPC requests. The alternative HTTP endpoint is `http://127.0.0.1:17321/mcp`; the GUI can start it under **MCP / Hooks**. Keep it on loopback. `server.token` enables bearer authentication. Tools have local file access and can change settings. Do not expose an unauthenticated server to the network.
 
-Start with `status`, then `add_media` with `paths`. For existing outputs use `audit_results` or `inspect_artifacts`. For fresh inputs, detect in scoped batches and generate one approved image at a time. `add_media` accepts optional `limit` and `offset` for **response** paging, not scan limits. Follow `next_offset` until null. Use explicit `media_ids` for scoped batches: omitting the list targets the loaded library; an empty or malformed list is rejected. Hooks can run commands on events such as `detection.finished` and `inpaint.finished`.
+Start with `status`, then `add_media` with `paths`. `limit` and `offset` page the **response**, not the scan. Follow `next_offset` until null. Always scope `detect_all` and `inpaint_all` with explicit `media_ids`: omitting the list targets the loaded library. Hooks can run commands on events such as `detection.finished` and `inpaint.finished`.
+
+With `status.capabilities.scoped_batch`, use `detect_and_inpaint` in two calls:
+
+1. Send `{"media_ids":["id1","id2"]}` (1–64 unique IDs). This detects fresh pages, saves their masks, preserves prior edits and skips existing outputs. Review each enabled overlay, `rows[].preview.windows` and `mask_check`. Check `zero_hits` for misses.
+2. Send `{"media_ids":["id1"],"generate":true,"approvals":[{"media_id":"id1","preview_id":"…"}]}` with the matching `preview.preview_id` for each approved page. Repeat the preview after edits or reconnection. The batch runs locally without hooks or external backends. Reimport and repeat step 1 after interruption. Check `exceptions` and `rows[].audit`: math-only QA is on by default and is not visual approval.
 
 ## Build and verify
 
@@ -197,7 +211,7 @@ python scripts/package_windows.py
 
 [GitHub Actions](https://github.com/spgsroot/Censor-Studio/actions/workflows/release.yml) builds and tests all three packages on demand. Pushing a matching `vX.Y.Z` tag publishes them with separate SHA-256 files after all jobs pass. See the [release guide](https://github.com/spgsroot/Censor-Studio/blob/main/docs/releasing.md).
 
-The Tokai images are external; the manifest is `docs/workflows/tokai_gt.json`. The packaging script needs trusted VC redistributables, the diffusion runtime and CUDA libraries (`--crt`, `--diffusion`, `--cuda`). It builds `target/portable/Censor-Studio-win64.zip` and checks extraction and DLL loading. The ZIP is a runtime distribution, not the source tree. Review redistribution terms before distributing third-party files.
+The Tokai images are external; the manifest is `docs/workflows/tokai_gt.json`. See [release prerequisites](docs/releasing.md) for the LaMa Manga exporter, trusted VC redistributables and diffusion runtime. The packaging script builds `target/portable/Censor-Studio-win64.zip` and checks extraction, DLL loading and inference. Review redistribution terms before distributing third-party files.
 
 ## Credits and licensing
 

@@ -109,9 +109,14 @@ fn same_export(source: &Path, dest: &Path) -> Result<bool> {
     }
 }
 
+enum Detector {
+    Torch(Er0mangaSeg),
+    Onnx(crate::onnx::Model),
+}
+
 struct ModelSlot {
     key: String,
-    seg: Er0mangaSeg,
+    seg: Detector,
 }
 
 #[derive(Default)]
@@ -119,6 +124,7 @@ struct Library {
     order: Vec<String>,
     media: HashMap<String, MediaFile>,
     masks: HashMap<String, GrayImage>,
+    annotations: HashMap<String, state::AnnotationState>,
 }
 
 struct Inner {
@@ -200,28 +206,51 @@ impl Engine {
         let config = self.config();
         let mut scan = media::scan_with_output(paths, &config.output)?;
         let mut lib = self.inner.library.write().unwrap();
-        for media in &mut scan.media {
-            if !lib.media.contains_key(&media.id) {
-                lib.order.push(media.id.clone());
-            }
-            // Sidecars do not persist output paths, so rediscover an existing
-            // inpaint result on disk (next to the source or in output.dir).
-            if media.output_path.is_none() {
-                let candidate = media::review_path(&media.path, &config.output);
-                let same_as_source = candidate == media.path
-                    || candidate
-                        .canonicalize()
-                        .ok()
-                        .zip(media.path.canonicalize().ok())
-                        .is_some_and(|(candidate, source)| candidate == source);
-                if !same_as_source && candidate.is_file() {
-                    media.output_path = Some(candidate);
+        let skipped = &mut scan.skipped;
+        scan.media.retain_mut(|media| {
+            let imported = (|| -> Result<()> {
+                // Reload under the same lock used by writers: the scanner's earlier
+                // read alone cannot establish a coherent baseline for this instance.
+                let _guard = state::lock_annotations(&media.path)?;
+                media.regions.clear();
+                media.detected = false;
+                media.mask_path = None;
+                media.overlay_path = None;
+                state::load_sidecar(media)
+                    .context("cannot import annotations; fix the sidecar and retry add_media")?;
+                let annotations = state::AnnotationState::read(&media.path)?;
+                if !lib.media.contains_key(&media.id) {
+                    lib.order.push(media.id.clone());
                 }
+                // Sidecars do not persist output paths, so rediscover an existing
+                // inpaint result on disk (next to the source or in output.dir).
+                if media.output_path.is_none() {
+                    let candidate = media::review_path(&media.path, &config.output);
+                    let same_as_source = candidate == media.path
+                        || candidate
+                            .canonicalize()
+                            .ok()
+                            .zip(media.path.canonicalize().ok())
+                            .is_some_and(|(candidate, source)| candidate == source);
+                    if !same_as_source && candidate.is_file() {
+                        media.output_path = Some(candidate);
+                    }
+                }
+                // IDs are path-based; a re-import may refer to a new source or mask.
+                lib.masks.remove(&media.id);
+                lib.annotations.insert(media.id.clone(), annotations);
+                lib.media.insert(media.id.clone(), media.clone());
+                Ok(())
+            })();
+            if let Err(error) = imported {
+                skipped.push(media::ScanError {
+                    path: media.path.clone(),
+                    error: format!("{error:#}"),
+                });
+                return false;
             }
-            // IDs are path-based; a re-import may refer to a new source or mask.
-            lib.masks.remove(&media.id);
-            lib.media.insert(media.id.clone(), media.clone());
-        }
+            true
+        });
         drop(lib);
         self.emit(
             "media.scanned",
@@ -262,6 +291,7 @@ impl Engine {
         ensure!(lib.media.remove(id).is_some(), "unknown media id {id:?}");
         lib.order.retain(|existing| existing != id);
         lib.masks.remove(id);
+        lib.annotations.remove(id);
         drop(lib);
         self.emit("media.removed", Some(id.to_string()), json!({}));
         Ok(())
@@ -273,6 +303,7 @@ impl Engine {
         lib.order.clear();
         lib.media.clear();
         lib.masks.clear();
+        lib.annotations.clear();
         drop(lib);
         self.emit("media.cleared", None, json!({}));
     }
@@ -348,7 +379,9 @@ impl Engine {
     }
 
     pub fn render_overlay(&self, id: &str) -> Result<PathBuf> {
+        let _commit = self.inner.commit.lock().unwrap();
         let media = self.get_media(id)?;
+        let _guard = self.annotation_guard(&media)?;
         let rgb = self.render_overlay_image(id, None)?;
         let path = media::overlay_path(&media.path);
         rgb.save_with_format(&path, image::ImageFormat::Png)
@@ -482,6 +515,24 @@ impl Engine {
         Ok(report)
     }
 
+    fn annotation_guard(&self, media: &MediaFile) -> Result<std::fs::File> {
+        let guard = state::lock_annotations(&media.path)?;
+        let current = state::AnnotationState::read(&media.path)?;
+        let lib = self.inner.library.read().unwrap();
+        ensure!(
+            lib.annotations.get(&media.id) == Some(&current),
+            "stale annotations for {}; nothing was written. Reimport this source with add_media (add_paths), then call get_regions and retry using the refreshed regions",
+            media.path.display()
+        );
+        Ok(guard)
+    }
+
+    fn remember_annotations(&self, media: &MediaFile) -> Result<()> {
+        let current = state::AnnotationState::read(&media.path)?;
+        self.inner.library.write().unwrap().annotations.insert(media.id.clone(), current);
+        Ok(())
+    }
+
     fn persist_media(&self, media: &mut MediaFile) -> Result<()> {
         let mask = self
             .inner
@@ -514,6 +565,7 @@ impl Engine {
         if mask.is_some() {
             media.mask_path = Some(media::mask_path(&media.path));
         }
+        self.remember_annotations(media)?;
         Ok(())
     }
 
@@ -521,6 +573,13 @@ impl Engine {
 
     pub fn get_regions(&self, id: &str) -> Result<Vec<Region>> {
         Ok(self.get_media(id)?.regions)
+    }
+
+    pub(crate) fn region_counts(&self, media_id: &str) -> Result<(usize, usize)> {
+        let lib = self.inner.library.read().unwrap();
+        let media = lib.media.get(media_id)
+            .ok_or_else(|| anyhow!("unknown media id {media_id:?}"))?;
+        Ok((media.regions.len(), media.regions.iter().filter(|r| r.enabled).count()))
     }
 
     pub(crate) fn region_alias(&self, media_id: &str, id: &str) -> String {
@@ -646,6 +705,7 @@ impl Engine {
         ensure!((1..=128).contains(&edits.len()), "expected 1..128 edits for one media item");
         let _commit = self.inner.commit.lock().unwrap();
         let mut media = self.get_media(media_id)?;
+        let _guard = self.annotation_guard(&media)?;
         let action = match edits.as_slice() {
             [Edit::Add(_)] => "added", [Edit::Update(..)] => "updated", _ => "batch",
         };
@@ -675,6 +735,7 @@ impl Engine {
     pub fn remove_region(&self, media_id: &str, region_id: &str) -> Result<()> {
         let _commit = self.inner.commit.lock().unwrap();
         let mut media = self.get_media(media_id)?;
+        let _guard = self.annotation_guard(&media)?;
         let before = media.regions.len();
         media.regions.retain(|region| region.id != region_id);
         ensure!(
@@ -698,7 +759,7 @@ impl Engine {
 
     pub async fn detect_media(&self, id: &str) -> Result<MediaFile> {
         self.emit("detection.started", Some(id.to_string()), json!({}));
-        let result = self.detect_media_inner(id).await;
+        let result = self.detect_media_inner(id, false).await;
         match &result {
             Ok(media) => self.emit(
                 "detection.finished",
@@ -718,9 +779,29 @@ impl Engine {
         result
     }
 
-    async fn detect_media_inner(&self, id: &str) -> Result<MediaFile> {
-        let media = self.get_media(id)?;
-        let config = self.config();
+    /// Scoped MCP detection deliberately bypasses event hooks and never redetects edits.
+    pub(crate) async fn detect_fresh(&self, id: &str) -> Result<MediaFile> {
+        self.detect_media_inner(id, true).await
+    }
+
+    async fn detect_media_inner(&self, id: &str, fresh_only: bool) -> Result<MediaFile> {
+        let media = {
+            let _commit = self.inner.commit.lock().unwrap();
+            let media = self.get_media(id)?;
+            let _guard = self.annotation_guard(&media)?;
+            if fresh_only {
+                if media.detected || !media.regions.is_empty() || media::sidecar_path(&media.path).try_exists()? {
+                    return Ok(media);
+                }
+                ensure!(!output_entry_exists(&media::review_path(&media.path, &self.config().output))?,
+                    "output appeared before detection; not changing annotations");
+            }
+            media
+        };
+        let mut config = self.config();
+        if fresh_only {
+            config.output.save_mask = true;
+        }
         ensure!(config.detection.enabled, "detection is disabled in config");
         let detect_config = config.clone();
         let engine = self.clone();
@@ -733,6 +814,13 @@ impl Engine {
         let _commit = self.inner.commit.lock().unwrap();
         // Re-read after inference: manual edits made while scoring must survive.
         let mut media = self.get_media(id)?;
+        let _guard = self.annotation_guard(&media)?;
+        if fresh_only {
+            ensure!(!media.detected && media.regions.is_empty() && !media::sidecar_path(&media.path).try_exists()?,
+                "annotations changed during detection; preserving them");
+            ensure!(!output_entry_exists(&media::review_path(&media.path, &self.config().output))?,
+                "output appeared during detection; not changing annotations");
+        }
         ensure!(detected.mask.dimensions() == (media.width, media.height),
             "source dimensions changed during detection; reimport the image");
         retain_annotations(&mut detected.regions, media.regions);
@@ -760,6 +848,7 @@ impl Engine {
             media.mask_path = None;
         }
         state::save_sidecar(&mut media, None)?;
+        self.remember_annotations(&media)?;
         {
             let mut lib = self.inner.library.write().unwrap();
             if lib.media.contains_key(id) {
@@ -817,23 +906,29 @@ impl Engine {
             return eromanga_seg::detect_without_model(image, detect_mosaic);
         }
         let Some(model_path) = runtime::resolve_model_path(cfg.model_path.as_deref()) else {
-            warnings.push(
-                "eromanga-seg model not found; set detection.model_path or CENSOR_EROMANGA_MODEL; using heuristics only".into(),
-            );
+            if cfg.model_path.is_some() || std::env::var_os("CENSOR_EROMANGA_MODEL").is_some_and(|v| !v.is_empty()) {
+                warnings.push(tr!(
+                    "Detector not found. Check the selected file in Settings. Using built-in detection.",
+                    "Детектор не найден. Проверьте путь в настройках. Работает встроенная детекция."
+                ).into());
+            }
             return eromanga_seg::detect_without_model(image, detect_mosaic);
         };
-        if runtime::prepare_torch_runtime().is_none() {
-            warnings.push(
-                "koharu-torch runtime not found; set CENSOR_TORCH_DIR; using heuristics only".into(),
-            );
-            return eromanga_seg::detect_without_model(image, detect_mosaic);
-        }
-        let (device, device_key) = match resolve_device(&cfg.device) {
-            Ok(value) => value,
-            Err(error) => {
+        let onnx = runtime::is_onnx(&model_path);
+        let (device, device_key) = if onnx {
+            (koharu_torch::Device::Cpu, format!("onnx:{}", cfg.device))
+        } else {
+            if runtime::prepare_torch_runtime().is_none() {
+                warnings.push(tr!(
+                    "TorchScript needs Koharu Torch. Select an ONNX detector or use built-in detection.",
+                    "Для TorchScript нужен Koharu Torch. Выберите ONNX или используйте встроенную детекцию."
+                ).into());
+                return eromanga_seg::detect_without_model(image, detect_mosaic);
+            }
+            resolve_device(&cfg.device).unwrap_or_else(|error| {
                 warnings.push(format!("{error:#}; using CPU"));
                 (koharu_torch::Device::Cpu, "cpu".to_string())
-            }
+            })
         };
         let key = format!("{}|{device_key}", model_path.display());
         let mut guard = self
@@ -844,7 +939,11 @@ impl Engine {
         let needs_load = guard.as_ref().map(|slot| slot.key != key).unwrap_or(true);
         if needs_load {
             let loaded = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                Er0mangaSeg::load(&model_path, device)
+                if onnx {
+                    crate::onnx::Model::load(&model_path, &cfg.device).map(Detector::Onnx)
+                } else {
+                    Er0mangaSeg::load(&model_path, device).map(Detector::Torch)
+                }
             }));
             match loaded {
                 Ok(Ok(seg)) => {
@@ -858,16 +957,22 @@ impl Engine {
                 }
                 Err(_) => {
                     warnings.push(
-                        "eromanga-seg model loading panicked (check torch DLLs); using heuristics only".into(),
+                        "eromanga-seg model loading panicked; using heuristics only".into(),
                     );
                     return eromanga_seg::detect_without_model(image, detect_mosaic);
                 }
             }
         }
-        let slot = guard.as_ref().expect("model slot was checked above");
-        let detected = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            slot.seg
-                .detect_layers(image, cfg.threshold, detect_mosaic)
+        let slot = guard.as_mut().expect("model slot was checked above");
+        let detected = std::panic::catch_unwind(AssertUnwindSafe(|| match &mut slot.seg {
+            Detector::Torch(seg) => seg.detect_layers(image, cfg.threshold, detect_mosaic),
+            Detector::Onnx(session) => {
+                let layers = eromanga_seg::detect_onnx(session, image, cfg.threshold, detect_mosaic)?;
+                if session.provider() == "cpu" && cfg.device.trim().to_ascii_lowercase().starts_with("cuda") {
+                    warnings.push(tr!("CUDA unavailable. Detection ran on CPU.", "CUDA недоступна. Детекция выполнена на CPU.").into());
+                }
+                Ok(layers)
+            }
         }));
         match detected {
             Ok(Ok(layers)) => Ok(layers),
@@ -906,7 +1011,7 @@ impl Engine {
             Some(id.to_string()),
             json!({"job_id": job_id}),
         );
-        let result = self.inpaint_media_inner(id, job_id).await;
+        let result = self.inpaint_media_inner(id, job_id, None).await;
         match &result {
             Ok(report) => self.emit(
                 "inpaint.finished",
@@ -960,6 +1065,7 @@ impl Engine {
     pub fn snapshot_result(&self, id: &str) -> Result<String> {
         let _commit = self.inner.commit.lock().unwrap();
         let entry = self.get_media(id)?;
+        let _guard = self.annotation_guard(&entry)?;
         crate::versions::snapshot(&entry, &self.result_location(&entry))
     }
 
@@ -969,11 +1075,17 @@ impl Engine {
         version: &str,
         edit: crate::versions::Edit,
     ) -> Result<Value> {
-        let entry = self.get_media(id)?;
-        let output = crate::audit::destination(self, &entry)?;
+        let (entry, output) = {
+            let _commit = self.inner.commit.lock().unwrap();
+            let entry = self.get_media(id)?;
+            let _guard = self.annotation_guard(&entry)?;
+            let output = crate::audit::destination(self, &entry)?;
+            (entry, output)
+        };
         let prepared = crate::versions::prepare(&entry, &output, version, edit)?;
         let _commit = self.inner.commit.lock().unwrap();
         let entry = self.get_media(id)?;
+        let _guard = self.annotation_guard(&entry)?;
         let output = crate::audit::destination(self, &entry)?;
         self.check_output_path(id, &output, &self.config())?;
         prepared.commit(&entry, &output)
@@ -982,6 +1094,7 @@ impl Engine {
     pub fn restore_result(&self, id: &str, version: &str) -> Result<Value> {
         let _commit = self.inner.commit.lock().unwrap();
         let mut entry = self.get_media(id)?;
+        let _guard = self.annotation_guard(&entry)?;
         let output = self.result_location(&entry);
         self.check_output_path(id, &output, &self.config())?;
         let restored = crate::versions::restore(&entry, &output, version)?;
@@ -991,6 +1104,7 @@ impl Engine {
         entry.overlay_path = None;
         entry.output_path = output.is_file().then_some(output);
         state::load_sidecar(&mut entry)?;
+        self.remember_annotations(&entry)?;
         let mut lib = self.inner.library.write().unwrap();
         lib.masks.remove(id);
         lib.media.insert(id.into(), entry);
@@ -1031,37 +1145,77 @@ impl Engine {
         Ok(())
     }
 
+    /// A preview token is evidence of the exact inputs, never automatic approval.
+    pub(crate) fn scoped_preview(&self, id: &str) -> Result<Value> {
+        let _commit = self.inner.commit.lock().unwrap();
+        let entry = self.get_media(id)?;
+        let _guard = self.annotation_guard(&entry)?;
+        ensure!(media::sidecar_path(&entry.path).is_file(), "persist annotations before approving generation");
+        let config = self.config();
+        let output = crate::audit::destination(self, &entry)?;
+        let before = inference_stamp(&entry.path, &output)?;
+        let shared = self.shared_mask(id)?;
+        let original = media::decode_image(&entry.path)?;
+        ensure!(original.dimensions() == (entry.width, entry.height), "source dimensions changed; reimport");
+        let check = crate::mask_guard::check(&entry.regions, &shared, &original.into_rgb8())?;
+        let windows = plan::plan_windows(&config, &entry.regions, entry.width, entry.height);
+        ensure!(before == inference_stamp(&entry.path, &output)?, "inputs changed during preview; retry");
+        Ok(json!({
+            "preview_id": scoped_preview_id(&entry, &config, &shared, &before)?,
+            "window_count": windows.len(), "windows": windows, "mask_check": check,
+            "mask_pixels": mask::count_nonzero(&mask::enabled_mask(&entry.regions, &shared)),
+        }))
+    }
+
+    /// Approved scoped MCP generation: no hooks, no external backend, no replacement.
+    pub(crate) async fn inpaint_new(&self, id: &str, preview_id: &str) -> Result<InpaintReport> {
+        self.inpaint_media_inner(id, None, Some(preview_id)).await
+    }
+
     async fn inpaint_media_inner(
         &self,
         id: &str,
         job_id: Option<&str>,
+        approval: Option<&str>,
     ) -> Result<InpaintReport> {
+        let new_only = approval.is_some();
         let config = self.config();
-        let media = self.get_media(id)?;
-        ensure!(
-            !media.regions.is_empty(),
-            "media {id:?} has no regions; run detection or add a manual region"
-        );
-        let output_path = media::output_path(
-            &media.path,
-            config.output.dir.as_deref(),
-            &config.output.suffix,
-            &config.output.format,
-        );
-        self.check_output_path(id, &output_path, &config)?;
-        let stamp = || -> Result<_> {
-            use sha2::{Digest, Sha256};
-            [&media.path, &media::sidecar_path(&media.path), &media::mask_path(&media.path), &output_path]
-                .into_iter().map(|p| -> Result<_> {
-                    Ok(if p.try_exists()? { Some(Sha256::digest(std::fs::read(p)?)) } else { None })
-                }).collect::<Result<Vec<_>>>()
-        };
-        let before = stamp()?;
-        let shared = self.shared_mask(id)?;
-        let original = media::decode_image(&media.path)?;
-        if regions_need_guard(&media.regions) {
-            crate::mask_guard::check(&media.regions, &shared, &original.to_rgb8())?.require_safe()?;
+        if new_only {
+            require_local_batch_backend(&config)?;
         }
+        let (media, output_path, before, shared, original) = {
+            let _commit = self.inner.commit.lock().unwrap();
+            let media = self.get_media(id)?;
+            let _guard = self.annotation_guard(&media)?;
+            ensure!(
+                !media.regions.is_empty(),
+                "media {id:?} has no regions; run detection or add a manual region"
+            );
+            let output_path = media::output_path(
+                &media.path,
+                config.output.dir.as_deref(),
+                &config.output.suffix,
+                &config.output.format,
+            );
+            self.check_output_path(id, &output_path, &config)?;
+            if new_only {
+                ensure!(!output_entry_exists(&output_path)?
+                    && !output_entry_exists(&media::review_path(&media.path, &config.output))?,
+                    "output already exists; scoped batch never overwrites");
+                ensure!(media::sidecar_path(&media.path).is_file(), "persist and preview the mask before generation");
+            }
+            let before = inference_stamp(&media.path, &output_path)?;
+            let shared = self.shared_mask(id)?;
+            if let Some(preview_id) = approval {
+                ensure!(preview_id == scoped_preview_id(&media, &config, &shared, &before)?,
+                    "stale or missing preview approval; preview the persisted mask again");
+            }
+            let original = media::decode_image(&media.path)?;
+            if new_only || regions_need_guard(&media.regions) {
+                crate::mask_guard::check(&media.regions, &shared, &original.to_rgb8())?.require_safe()?;
+            }
+            (media, output_path, before, shared, original)
+        };
         let engine = self.clone();
         let media_id = id.to_string();
         let job_id_owned = job_id.map(str::to_string);
@@ -1085,16 +1239,21 @@ impl Engine {
         .await?;
         let _commit = self.inner.commit.lock().unwrap();
         let mut updated = self.get_media(id)?;
-        ensure!(before == stamp()? && serde_json::to_vec(&updated.regions)? == serde_json::to_vec(&regions)?,
+        let _guard = self.annotation_guard(&updated)?;
+        ensure!(before == inference_stamp(&media.path, &output_path)? && serde_json::to_vec(&updated.regions)? == serde_json::to_vec(&regions)?,
             "source, output or annotations changed during inference; not overwriting");
         self.check_output_path(id, &output_path, &config)?;
         // Preserve a legacy result before the first overwrite. This is a recovery
         // copy, not a claim that today's annotations originally produced it.
-        if output_path.is_file() && crate::versions::matched_version(&updated, &output_path)?.is_none() {
+        if !new_only && output_path.is_file() && crate::versions::matched_version(&updated, &output_path)?.is_none() {
             crate::versions::snapshot(&updated, &output_path).context("cannot back up existing output; refusing to overwrite")?;
         }
-        self.persist_media(&mut updated)?;
-        inpaint::save_output(&config, &output, &output_path)?;
+        if new_only {
+            save_new_output(&config, &output, &output_path)?;
+        } else {
+            self.persist_media(&mut updated)?;
+            inpaint::save_output(&config, &output, &output_path)?;
+        }
         match crate::versions::generated(&updated, &output_path) {
             Ok(version) => report.version_id = Some(version),
             Err(e) => report.warnings.push(format!("Output saved but history snapshot failed: {e:#}")),
@@ -1464,8 +1623,11 @@ impl Engine {
             "with_output": media.iter().filter(|m| m.output_path.is_some()).count(),
             "config_path": self.config_path(),
             "model_path": model,
-            "torch_runtime": runtime::prepare_torch_runtime(),
-            "qwen_native": crate::qwen_native::describe_paths(&qwen_extra),
+            "torch_runtime": runtime::find_torch_runtime_dir(),
+            "onnx_runtime": runtime::onnx_library(),
+            "onnx_device": config.detection.device,
+            "lama_model": runtime::lama_path(),
+            "qwen_native": crate::qwen_native::diagnostics(&qwen_extra),
             "backend": config.qwen.backend,
             "detection_enabled": config.detection.enabled,
             "artifact_qa": crate::quality::model_status(),
@@ -1475,6 +1637,54 @@ impl Engine {
             "events": self.inner.events.read().unwrap().len(),
         })
     }
+}
+
+pub(crate) fn require_local_batch_backend(config: &AppConfig) -> Result<()> {
+    ensure!(matches!(config.qwen.backend.trim().to_ascii_lowercase().as_str(),
+        "" | "fill" | "preview" | "lama" | "native" | "qwen" | "qwen-native" | "qwen_native" | "sd" | "diffusion"),
+        "scoped batch blocks external or unknown backends; select a local backend explicitly");
+    Ok(())
+}
+
+fn scoped_preview_id(
+    entry: &MediaFile,
+    config: &AppConfig,
+    shared: &GrayImage,
+    stamp: &[Option<[u8; 32]>],
+) -> Result<String> {
+    let private_masks: Vec<_> = entry.regions.iter()
+        .map(|r| r.mask.as_ref().map(|m| crate::versions::hash(m.as_raw()))).collect();
+    Ok(crate::versions::hash(&serde_json::to_vec(&json!({
+        "media_id": entry.id, "stamp": stamp, "regions": entry.regions,
+        "shared_mask": crate::versions::hash(shared.as_raw()), "private_masks": private_masks,
+        "qwen": config.qwen, "output": config.output, "device": config.detection.device,
+    }))?))
+}
+
+pub(crate) fn output_entry_exists(path: &Path) -> Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("cannot check output {}", path.display())),
+    }
+}
+
+/// An intervening file or symlink must win even after inference has finished.
+fn save_new_output(config: &AppConfig, image: &DynamicImage, output: &Path) -> Result<()> {
+    let parent = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let ext = output.extension().context("missing output extension")?;
+    let staged = tempfile::Builder::new().suffix(&format!(".{}", ext.to_string_lossy())).tempfile_in(parent)?;
+    inpaint::encode_output(config, image, staged.path())?;
+    staged.as_file().sync_all()?;
+    staged.persist_noclobber(output)
+        .with_context(|| format!("cannot publish new output {}; existing entries are never overwritten", output.display()))?;
+    Ok(())
+}
+
+fn inference_stamp(source: &Path, output: &Path) -> Result<Vec<Option<[u8; 32]>>> {
+    [source, &media::sidecar_path(source), &media::mask_path(source), output]
+        .into_iter().map(state::file_stamp).collect()
 }
 
 fn regions_need_guard(regions: &[Region]) -> bool {
@@ -1587,7 +1797,8 @@ fn validate_config(config: &AppConfig) -> Result<()> {
         matches!(
             detection.device.trim().to_ascii_lowercase().as_str(),
             "" | "auto" | "cpu" | "cuda"
-        ) || detection.device.trim().to_ascii_lowercase().starts_with("cuda:"),
+        ) || detection.device.trim().to_ascii_lowercase().strip_prefix("cuda:")
+            .is_some_and(|id| id.parse::<i32>().is_ok_and(|n| n >= 0)),
         "detection.device must be auto, cpu, cuda or cuda:N"
     );
     let qwen = &config.qwen;
@@ -1595,7 +1806,7 @@ fn validate_config(config: &AppConfig) -> Result<()> {
     ensure!(
         matches!(
             backend.as_str(),
-            "" | "native"
+            "" | "lama" | "native"
                 | "qwen"
                 | "qwen-native"
                 | "qwen_native"
@@ -1609,7 +1820,7 @@ fn validate_config(config: &AppConfig) -> Result<()> {
                 | "cmd"
                 | "script"
         ),
-        "qwen.backend must be native, fill, comfyui or command"
+        "qwen.backend must be lama, native, fill, comfyui or command"
     );
     if matches!(backend.as_str(), "command" | "cmd" | "script") {
         ensure!(!qwen.command.trim().is_empty(), "qwen.command is required for the command backend");
@@ -1719,6 +1930,159 @@ mod tests {
             error: None,
             warnings: Vec::new(),
         }
+    }
+
+    #[test]
+    fn new_output_publication_never_replaces_an_intervening_entry() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let output = dir.path().join("result.png");
+        let source = dir.path().join("protected.png");
+        assert!(!output_entry_exists(&output)?);
+        std::fs::write(&source, b"another writer's result")?;
+        std::fs::hard_link(&source, &output)?;
+        let image = DynamicImage::new_rgb8(8, 8);
+        assert!(save_new_output(&AppConfig::default(), &image, &output).is_err());
+        assert_eq!(std::fs::read(&output)?, b"another writer's result");
+        assert_eq!(std::fs::read(&source)?, b"another writer's result");
+        let new_output = dir.path().join("new.png");
+        save_new_output(&AppConfig::default(), &image, &new_output)?;
+        assert_eq!(image::image_dimensions(new_output)?, (8, 8));
+        Ok(())
+    }
+
+    #[test]
+    fn stale_server_cannot_edit_or_write_artifacts_until_reimport() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("page.png");
+        let unrelated = dir.path().join("other.png");
+        for path in [&source, &unrelated] {
+            RgbImage::new(16, 16).save(path)?;
+        }
+        let first = Engine::with_config(AppConfig::default());
+        let stale = Engine::with_config(AppConfig::default());
+        let id = first.add_paths(std::slice::from_ref(&source))?.media[0].id.clone();
+        let other_id = stale.add_paths(&[source.clone(), unrelated])?.media
+            .iter().find(|m| m.id != id).unwrap().id.clone();
+        let region = first.add_region(&id, NewRegion::default())?;
+        assert_eq!(first.region_counts(&id)?, (1, 1));
+        let sidecar = std::fs::read(media::sidecar_path(&source))?;
+        let overlay = std::fs::read(media::overlay_path(&source))?;
+        let results = [
+            stale.add_region(&id, NewRegion::default()).map(|_| ()),
+            stale.update_region(&id, &region.id, RegionPatch::default()).map(|_| ()),
+            stale.edit_regions(&id, vec![
+                crate::region_edits::Edit::Add(NewRegion::default()),
+                crate::region_edits::Edit::Update(region.id.clone(), RegionPatch::default()),
+            ]).map(|_| ()),
+            stale.remove_region(&id, &region.id),
+            stale.render_overlay(&id).map(|_| ()),
+            stale.snapshot_result(&id).map(|_| ()),
+            stale.restore_result(&id, "not-a-version").map(|_| ()),
+            stale.derive_result(&id, "not-a-version", crate::versions::Edit::Import(source.clone())).map(|_| ()),
+        ];
+        for result in results {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("stale annotations"), "{error}");
+            assert!(error.contains("add_media") && error.contains("get_regions"), "{error}");
+        }
+        assert!(stale.get_regions(&id)?.is_empty());
+        assert_eq!(std::fs::read(media::sidecar_path(&source))?, sidecar);
+        assert_eq!(std::fs::read(media::overlay_path(&source))?, overlay);
+        stale.add_region(&other_id, NewRegion::default())?;
+        stale.add_paths(std::slice::from_ref(&source))?;
+        assert_eq!(stale.get_regions(&id)?[0].id, region.id);
+        stale.update_region(&id, &region.id, RegionPatch {
+            label: Some("refreshed".into()), enabled: Some(false), ..Default::default()
+        })?;
+        assert_eq!(stale.region_counts(&id)?, (1, 0));
+        assert!(first.add_region(&id, NewRegion::default()).unwrap_err().to_string()
+            .contains("stale annotations"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_server_refuses_detection_and_generation_before_work() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("page.png");
+        RgbImage::new(16, 16).save(&source)?;
+        let first = Engine::with_config(AppConfig::default());
+        let stale = Engine::with_config(AppConfig::default());
+        let id = first.add_paths(std::slice::from_ref(&source))?.media[0].id.clone();
+        stale.add_paths(std::slice::from_ref(&source))?;
+        first.add_region(&id, NewRegion::default())?;
+        let before = inference_stamp(&source, &first.result_location(&first.get_media(&id)?))?;
+        assert!(stale.detect_media(&id).await.unwrap_err().to_string().contains("stale annotations"));
+        assert!(stale.inpaint_media(&id).await.unwrap_err().to_string().contains("stale annotations"));
+        assert_eq!(inference_stamp(&source, &first.result_location(&first.get_media(&id)?))?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn mask_changes_and_sidecar_deletion_require_explicit_reimport() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("page.png");
+        RgbImage::new(16, 16).save(&source)?;
+        let engine = Engine::with_config(AppConfig::default());
+        let paths = std::slice::from_ref(&source);
+        let id = engine.add_paths(paths)?.media[0].id.clone();
+        assert_eq!(engine.shared_mask(&id)?.get_pixel(0, 0)[0], 0);
+        let raw = GrayImage::from_pixel(16, 16, image::Luma([193]));
+        state::save_mask(&media::mask_path(&source), &raw)?;
+        assert!(engine.add_region(&id, NewRegion::default()).unwrap_err().to_string()
+            .contains("stale annotations"));
+        engine.add_paths(paths)?;
+        assert_eq!(engine.shared_mask(&id)?, raw);
+        engine.add_region(&id, NewRegion::default())?;
+        std::fs::remove_file(media::sidecar_path(&source))?;
+        assert!(engine.add_region(&id, NewRegion::default()).unwrap_err().to_string()
+            .contains("stale annotations"));
+        engine.add_paths(paths)?;
+        assert!(engine.get_regions(&id)?.is_empty());
+        engine.add_region(&id, NewRegion::default())?;
+        std::fs::write(media::sidecar_path(&source), b"invalid")?;
+        let scan = engine.add_paths(paths)?;
+        assert!(scan.media.is_empty());
+        assert_eq!(scan.skipped.len(), 1);
+        assert_eq!(scan.skipped[0].path, source);
+        assert!(scan.skipped[0].error.contains("invalid sidecar"));
+        assert_eq!(engine.get_regions(&id)?.len(), 1);
+        assert!(engine.add_region(&id, NewRegion::default()).unwrap_err().to_string()
+            .contains("stale annotations"));
+        assert_eq!(std::fs::read(media::sidecar_path(&source))?, b"invalid");
+        Ok(())
+    }
+
+    #[test]
+    fn restore_checks_staleness_and_refreshes_its_own_baseline() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("page.png");
+        RgbImage::new(16, 16).save(&source)?;
+        let engine = Engine::with_config(AppConfig::default());
+        let other = Engine::with_config(AppConfig::default());
+        let paths = std::slice::from_ref(&source);
+        let id = engine.add_paths(paths)?.media[0].id.clone();
+        let region = engine.add_region(&id, NewRegion {
+            label: Some("saved".into()), ..Default::default()
+        })?;
+        let output = engine.result_location(&engine.get_media(&id)?);
+        RgbImage::new(16, 16).save(&output)?;
+        let version = engine.snapshot_result(&id)?;
+        other.add_paths(paths)?;
+        engine.update_region(&id, &region.id, RegionPatch {
+            label: Some("changed".into()), ..Default::default()
+        })?;
+        let before = std::fs::read(media::sidecar_path(&source))?;
+        assert!(other.restore_result(&id, &version).unwrap_err().to_string()
+            .contains("stale annotations"));
+        assert_eq!(std::fs::read(media::sidecar_path(&source))?, before);
+        engine.restore_result(&id, &version)?;
+        assert_eq!(engine.get_regions(&id)?[0].label.as_deref(), Some("saved"));
+        engine.add_region(&id, NewRegion::default())?;
+        other.add_paths(paths)?;
+        other.add_region(&id, NewRegion::default())?;
+        assert!(engine.add_region(&id, NewRegion::default()).unwrap_err().to_string()
+            .contains("stale annotations"));
+        Ok(())
     }
 
     #[test]

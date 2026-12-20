@@ -14,6 +14,8 @@ use crate::{
     types::{AppConfig, RegionKind, now_secs},
 };
 
+mod batch;
+
 const SERVER_NAME: &str = "censor-studio";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -212,7 +214,7 @@ async fn handle_request(engine: &Engine, request: &Value) -> Option<Value> {
                         "logging": {}
                     },
                     "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
-                    "instructions": "Detect censorship in manga/anime images and folders, inspect and edit per-region prompts/settings, preview inpainting windows, and run Qwen-Image 2.1 (native / ComfyUI / command / fill) inpainting. Use only IDs returned by add_media for this task; skip generation for existing output_path. Use audit_results with explicit IDs for QA; status reads the review ledger without running detectors. Never approve from scores alone. Events trigger configured hooks."
+                    "instructions": "Detect censorship in manga/anime images and folders, inspect and edit per-region prompts/settings, preview inpainting windows, and run local inpainting. Use detect_and_inpaint for a scoped, resumable batch: explicit IDs, preserve prior detection and edits, skip existing outputs, no generation by default, no hooks or external backends. Generation requires a persisted mask from an earlier call and explicit matching preview approvals. Other tools retain their individual behavior and configured event hooks. Use audit_results with explicit IDs for QA; status reads the review ledger without running detectors. Never approve from scores alone."
                 }),
             )
         }
@@ -330,8 +332,9 @@ fn polygon_schema() -> Value {
 
 fn inspection_schema() -> Value {
     schema(json!({"media_id":{"type":"string"}, "version_id":{"type":"string"},
-        "detectors":{"type":"array","items":{"type":"string","enum":["pal","vst","hadm-l","hadm-g"]},
-          "description":"Omit for installed HADM on nonempty masks; [] for math only. Explicit list overrides auto. Math always runs."}}), &["media_id"])
+        "detectors":{"type":"array","oneOf":[{"const":["auto"]},
+          {"items":{"type":"string","enum":["pal","vst","hadm-l","hadm-g"]}}],
+          "description":"Omit or use [\"auto\"] for installed HADM on nonempty masks; [] for math only. Explicit list overrides auto. Math always runs."}}), &["media_id"])
 }
 
 fn bbox_schema() -> Value {
@@ -443,7 +446,7 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "detect_media",
-            "Run Er0mangaSeg + mosaic + white-stroke detection on one media item, post-process the mask, extract typed regions, save mask/overlay/sidecar. Uses heuristics with warnings when the model/runtime is unavailable.",
+            "Detect bars and mosaic with built-in rules and optional Er0mangaSeg (ONNX or TorchScript). Save mask/overlay/sidecar. A failed model reports a warning and leaves built-in detection active.",
             schema(json!({"media_id": {"type": "string"}}), &["media_id"]),
         ),
         tool(
@@ -456,20 +459,20 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "get_regions",
-            "Regions with full id and short_id (R01, R02...). Short IDs are scoped to this media and server session; refresh after reconnect.",
-            schema(json!({"media_id": {"type": "string"}}), &["media_id"]),
+            "Get full id and session-only short_id for each region. Never infer R numbers from sidecars or order. Refresh after reimport. compact:true omits prompts, settings and vertices. confidence is mask support, not a probability.",
+            schema(json!({"media_id":{"type":"string"},"compact":{"type":"boolean"}}), &["media_id"]),
         ),
-        tool("refine_region", "Preview tight polygons for isolated dark/white strips inside a loose bbox with margin. No edits. Empty means inconclusive. Apply reviewed polygons with kind manual.",
+        tool("refine_region", "Preview isolated dark/white strips inside a bbox with margin. No edits. Empty suggestions include reason; review the crop, never fill the loose box.",
             schema(json!({"media_id":{"type":"string"},"bbox":bbox_schema()}), &["media_id","bbox"])),
         tool("add_region", "Add one tight shape per strip, never the surrounding object. Manual fills EVERY pixel inside the polygon or bbox. Omit bbox with polygon. enabled defaults to true; set false for drafts.", single),
         tool("update_region", "Patch a region by id or short_id. Providing a polygon without bbox recomputes its bounds.",
             schema(json!({"media_id":{"type":"string"},"region_id":{"type":"string"},"patch":patch}), &["media_id","region_id","patch"])),
-        tool("update_regions_batch", "Validate all edits for one page before saving once. One update per region. Use {region_id,patch} or {add:{polygon:...}} for each edit.",
-            schema(json!({"media_id":{"type":"string"}, "edits":{"type":"array","minItems":1,"maxItems":128,"items":{"oneOf":[
+        tool("update_regions_batch", "Validate all edits on one page before saving once. Use {region_id,patch} or {add:{polygon:...}}. regions and count cover changed rows only; total_count and enabled_count cover the page. Use compact:true for large batches.",
+            schema(json!({"media_id":{"type":"string"}, "compact":{"type":"boolean"}, "edits":{"type":"array","minItems":1,"maxItems":128,"items":{"oneOf":[
                 schema(json!({"region_id":{"type":"string"},"patch":patch}), &["region_id","patch"]),
                 schema(json!({"add":add}), &["add"])
             ]}}}), &["media_id","edits"])),
-        tool("audit_results", "Explicit IDs only. run (default): inspect verified live results once and persist QA locally. status: read only; report: compact read-only page and evidence summary; refresh: recheck and clear prior verdict. details:true returns cached findings in run/status/refresh. ready_to_report is NOT all_passed. No generation.",
+        tool("audit_results", "Returns rows[] keyed by media_id, counts and total. Explicit IDs only. run: inspect verified live results once and persist QA locally. status: read only; report: compact read-only evidence; refresh: recheck and clear prior verdict. details:true returns cached findings in run/status/refresh. ready_to_report is NOT all_passed. No generation.",
             schema(json!({"media_ids":scoped_ids(64),"mode":{"type":"string","enum":["run","status","refresh","report"]},"details":{"type":"boolean"},"detectors":detectors}), &["media_ids"])),
         tool("record_review", "Persist a visual decision for one unchanged live result. Copy audit_results rows[].record_args, add verdict, visual_checked and note. Never pass on scores alone. Include concrete evidence in note.",
             schema(json!({"media_id":{"type":"string"},"review_id":{"type":"string"},"detectors":detectors,"verdict":{"type":"string","enum":["passed","defective","unverified"]},"visual_checked":{"type":"boolean"},"note":{"type":"string","minLength":1,"maxLength":1000}}),
@@ -509,7 +512,7 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "inpaint_media",
-            "Run the configured Qwen-Image 2.1 backend on one media item: plan windows, crop context, call native (local stable-diffusion.cpp with Koharu models), fill, ComfyUI or command, align+tone-match, paste under each region mask, save output. Returns the report.",
+            "Inpaint enabled regions with local LaMa Manga (auto acceleration, no prompts), native Qwen, fill preview, ComfyUI or command. Save the masked result and return the report.",
             schema(json!({"media_id": {"type": "string"}}), &["media_id"]),
         ),
         tool(
@@ -522,14 +525,8 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "detect_and_inpaint",
-            "Pipeline: optionally detect on the given/all media ids, then inpaint all of them. Returns both jobs. With detect=false only inpaints.",
-            schema(
-                json!({
-                    "media_ids": {"type": "array", "items": {"type": "string"}},
-                    "detect": {"type": "boolean", "description": "Run detection first (default true)"}
-                }),
-                &[],
-            ),
+            "Scoped resumable batch, explicit IDs only. Skip existing outputs; preserve detection and edits; detect fresh pages only. Default previews without generation. To generate, review the persisted mask/windows from a PREVIOUS call, then pass generate:true and approvals:[{media_id,preview_id}]. Changed inputs invalidate approval; freshly detected pages cannot generate in the same call. Local backends only, no hooks. Math-only audit uses the existing ledger, never automatic approval. Reimport sources and repeat after restart. Returns compact rows, counts and exceptions.",
+            batch::schema(),
         ),
         tool("list_jobs", "List jobs (detect/inpaint) with status, progress, outputs and logs.", schema(json!({}), &[])),
         tool(
@@ -620,13 +617,24 @@ fn region_list(engine:&Engine, media_id:&str, regions:&[Region]) -> Vec<Value> {
     regions.iter().map(|r|region_value(engine,media_id,r)).collect()
 }
 
+fn region_rows(engine: &Engine, id: &str, regions: &[Region], compact: bool) -> Vec<Value> {
+    if !compact {
+        return region_list(engine, id, regions);
+    }
+    regions.iter().map(|r| json!({
+        "id": r.id, "short_id": engine.region_alias(id, &r.id), "kind": r.kind,
+        "bbox": r.bbox, "enabled": r.enabled, "has_polygon": r.polygon.is_some(),
+    })).collect()
+}
+
 async fn call_tool(engine: &Engine, name: &str, args: Value) -> Result<Value> {
     match name {
         "status" => {
             let mut status = engine.status();
             status["server_version"] = json!(SERVER_VERSION);
             status["capabilities"] = json!({"review_report":true,"verified_candidates":true,
-                "native_review_tiles":true,"mask_guard":true,"lossless_auto":true,"record_args":true});
+                "native_review_tiles":true,"mask_guard":true,"lossless_auto":true,"record_args":true,
+                "compact_regions":true,"refine_reason":true,"scoped_batch":true});
             Ok(status)
         }
         "get_config" => Ok(serde_json::to_value(engine.config())?),
@@ -736,21 +744,27 @@ async fn call_tool(engine: &Engine, name: &str, args: Value) -> Result<Value> {
         "get_regions" => {
             let media_id = required_str(&args, "media_id")?;
             let regions = engine.get_regions(&media_id)?;
-            Ok(json!({"media_id": media_id, "count": regions.len(), "regions": region_list(engine,&media_id,&regions)}))
+            let compact = args.get("compact").and_then(Value::as_bool).unwrap_or(false);
+            Ok(json!({"media_id": media_id, "count": regions.len(),
+                "enabled_count":regions.iter().filter(|r|r.enabled).count(),
+                "regions":region_rows(engine,&media_id,&regions,compact)}))
         }
         "refine_region" => {
             let id = required_str(&args, "media_id")?;
             let bbox = serde_json::from_value(args["bbox"].clone()).context("expected bbox")?;
             let media = engine.get_media(&id)?;
             let image = crate::media::decode_image(&media.path)?.into_rgb8();
-            let suggestions = crate::refine::suggest(&image,bbox)?;
-            Ok(json!({"media_id":id,"suggestions":suggestions,"applied":false}))
+            let preview = crate::refine::preview(&image, bbox)?;
+            Ok(json!({"media_id":id,"suggestions":preview.suggestions,"reason":preview.reason,"applied":false}))
         }
         "update_regions_batch" => {
             let id = required_str(&args, "media_id")?;
             let edits = region_edits::batch(&args["edits"])?;
             let regions = engine.edit_regions(&id, edits)?;
-            Ok(json!({"media_id":id, "count":regions.len(), "regions":region_list(engine,&id,&regions)}))
+            let compact = args.get("compact").and_then(Value::as_bool).unwrap_or(false);
+            let (total, enabled) = engine.region_counts(&id)?;
+            Ok(json!({"media_id":id, "count":regions.len(), "total_count":total,"enabled_count":enabled,
+                "regions":region_rows(engine,&id,&regions,compact)}))
         }
         "add_region" => {
             let media_id = required_str(&args, "media_id")?;
@@ -858,22 +872,7 @@ async fn call_tool(engine: &Engine, name: &str, args: Value) -> Result<Value> {
             let job = engine.inpaint_many(ids).await?;
             Ok(serde_json::to_value(job)?)
         }
-        "detect_and_inpaint" => {
-            let detect = args.get("detect").and_then(Value::as_bool).unwrap_or(true);
-            let ids = optional_strings(&args, "media_ids")?;
-            if let Some(explicit) = &ids {
-                for id in explicit {
-                    engine.get_media(id)?;
-                }
-            }
-            let detect_job = if detect {
-                Some(engine.detect_many(ids.clone()).await?)
-            } else {
-                None
-            };
-            let inpaint_job = engine.inpaint_many(ids).await?;
-            Ok(json!({"detect_job": detect_job, "inpaint_job": inpaint_job}))
-        }
+        "detect_and_inpaint" => batch::run(engine, args).await,
         "list_jobs" => {
             let jobs = engine.list_jobs();
             Ok(json!({"count": jobs.len(), "jobs": jobs}))
@@ -1036,6 +1035,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn paged_import_skips_bad_annotations_and_preserves_saved_edits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let engine = Engine::with_config(AppConfig::default());
+        let source = dir.path().join("a.png");
+        let bad = dir.path().join("b.png");
+        for name in ["a.png", "b.png", "c.png"] {
+            image::GrayImage::new(16, 16).save(dir.path().join(name))?;
+        }
+        let first = call_tool(&engine, "add_media", json!({"paths":[source]})).await?;
+        let id = first["added"][0]["id"].clone();
+        call_tool(&engine, "add_region", json!({
+            "media_id":id, "bbox":{"x":2,"y":2,"width":3,"height":3},
+            "enabled":false, "prompt":"saved edit"
+        })).await?;
+        let sidecar = crate::media::sidecar_path(&source);
+        let saved = std::fs::read(&sidecar)?;
+        std::fs::write(crate::media::sidecar_path(&bad), b"invalid")?;
+        let mut args = json!({"paths":[dir.path()],"limit":1});
+        let first = call_tool(&engine, "add_media", args.clone()).await?;
+        assert_eq!(first["added_count"], 2);
+        assert_eq!(first["added"][0]["id"], id);
+        assert_eq!(first["next_offset"], 1);
+        assert_eq!(first["skipped"][0]["path"], json!(bad));
+        assert!(first["skipped"][0]["error"].as_str().unwrap().contains("invalid sidecar"));
+        args["offset"] = first["next_offset"].clone();
+        let second = call_tool(&engine, "add_media", args).await?;
+        assert_eq!(second["added"][0]["name"], "c.png");
+        assert!(second["next_offset"].is_null());
+        assert_eq!(engine.media_count(), 2);
+        let regions = call_tool(&engine, "get_regions", json!({"media_id":id})).await?;
+        assert_eq!(regions["regions"][0]["enabled"], false);
+        assert_eq!(regions["regions"][0]["prompt"], "saved edit");
+        assert_eq!(std::fs::read(sidecar)?, saved);
+        assert_eq!(std::fs::read(crate::media::sidecar_path(&bad))?, b"invalid");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn batch_aliases_geometry_and_rejection_without_writes() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let engine = Engine::with_config(AppConfig::default());
@@ -1087,6 +1124,22 @@ mod tests {
         let listed = call_tool(&engine,"get_regions",json!({"media_id":id})).await?;
         assert_eq!(listed["regions"][0]["short_id"],"R02");
         assert_eq!(listed["regions"][0]["id"],ok["regions"][1]["id"]);
+        let fresh = Engine::with_config(AppConfig::default());
+        fresh.add_paths(&[dir.path().join("strip.png")])?;
+        let rows = call_tool(&fresh,"get_regions",json!({"media_id":id,"compact":true})).await?;
+        assert_eq!(rows["regions"][0]["id"], listed["regions"][0]["id"]);
+        assert_eq!(rows["regions"][0]["has_polygon"], true);
+        let batch = json!({"media_id":id,"compact":true,"edits":[
+            {"add":{"bbox":{"x":2,"y":2,"width":8,"height":3},"enabled":false}}
+        ]});
+        let reply = call_tool(&fresh,"update_regions_batch",batch).await?;
+        assert_eq!(reply["count"], 1);
+        assert_eq!(reply["total_count"], 2);
+        assert_eq!(reply["enabled_count"], 1);
+        assert_eq!(reply["regions"][0]["enabled"], false);
+        let empty = call_tool(&fresh,"refine_region",json!({"media_id":id,
+            "bbox":{"x":0,"y":0,"width":15,"height":15}})).await?;
+        assert_eq!(empty["reason"], "no_solid_strip");
         Ok(())
     }
 

@@ -123,6 +123,7 @@ pub struct Pack {
     selected: bool,
     missing: [bool; 5],
     conflict: Option<PathBuf>,
+    extra: serde_json::Value,
 }
 
 impl Pack {
@@ -157,7 +158,9 @@ impl Pack {
             .find(|p| p.is_file() && p.metadata().is_ok_and(|m| m.len() == asset.size))
             .unwrap_or(target)
         });
-        Self::inspect(files, selected.is_some())
+        let mut pack = Self::inspect(files, selected.is_some());
+        pack.extra = config.comfyui_extra.clone();
+        pack
     }
 
     fn inspect(files: [PathBuf; 5], selected: bool) -> Self {
@@ -177,6 +180,7 @@ impl Pack {
             selected,
             missing,
             conflict,
+            extra: serde_json::json!({}),
         }
     }
 
@@ -204,10 +208,22 @@ impl Pack {
             self.conflict.is_none(),
             tr!("Check the selected file or change the download folder", "Проверьте выбранный файл или смените папку загрузки")
         );
+        let mut extra = self
+            .extra
+            .as_object()
+            .context(tr!("comfyui_extra must be a JSON object", "comfyui_extra должен быть объектом JSON"))?
+            .clone();
+        for (asset, path) in ASSETS.iter().zip(&self.files) {
+            extra.insert(asset.key.into(), serde_json::to_value(path)?);
+        }
+        #[cfg(windows)]
+        {
+            report(tr!("Checking NVIDIA driver and GPU…", "Проверка драйвера NVIDIA и видеокарты…").into());
+            report(crate::qwen_native::check_install_hardware(&extra)?);
+            self.check_space()?;
+        }
         report(tr!("Checking Inpaint libraries…", "Проверка библиотек Inpaint…").into());
         crate::runtime::prepare_diffusion_runtime()?;
-        #[cfg(windows)]
-        self.check_space()?;
         let client = Client::builder()
             .https_only(true)
             .connect_timeout(Duration::from_secs(20))
@@ -246,12 +262,31 @@ impl Pack {
                     .with_context(|| tf!("Could not download {}. Check your connection and disk space, then retry.", "Не удалось скачать {}. Проверьте сеть и место на диске, затем повторите.", asset.label))?;
             }
         }
+        report(tr!(
+            "Loading Qwen context to verify setup…",
+            "Загрузка контекста Qwen для проверки установки…"
+        ).into());
+        let guard = crate::quality::MODEL_GATE.lock().await;
+        tokio::task::spawn_blocking(move || {
+            // Keep the gate until native loading ends, even if installation is cancelled.
+            let _guard = guard;
+            crate::qwen_native::verify_context(&extra)
+        })
+        .await
+        .context(tr!(
+            "Qwen setup worker failed. Settings were not changed; retry setup.",
+            "Ошибка процесса проверки Qwen. Настройки не изменены; повторите установку."
+        ))?
+        .context(tr!(
+            "Qwen could not initialize with the selected files and settings. Settings were not changed; downloaded files are kept. Check the runtime, device setting and available GPU/RAM memory, then retry.",
+            "Не удалось создать контекст Qwen с выбранными файлами и настройками. Настройки не изменены, скачанные файлы сохранены. Проверьте runtime, параметр device и свободную память GPU/ОЗУ, затем повторите."
+        ))?;
         Ok(())
     }
 
     #[cfg(windows)]
     fn check_space(&self) -> Result<()> {
-        use std::{os::windows::ffi::OsStrExt, ptr::null_mut};
+        use std::{collections::BTreeMap, os::windows::ffi::OsStrExt, ptr::null_mut};
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn GetDiskFreeSpaceExW(
@@ -260,39 +295,84 @@ impl Pack {
                 total: *mut u64,
                 free: *mut u64,
             ) -> i32;
+            fn GetVolumePathNameW(path: *const u16, volume: *mut u16, length: u32) -> i32;
+            fn GetVolumeInformationW(
+                root: *const u16,
+                name: *mut u16,
+                name_length: u32,
+                serial: *mut u32,
+                max_component: *mut u32,
+                flags: *mut u32,
+                filesystem: *mut u16,
+                filesystem_length: u32,
+            ) -> i32;
         }
-        // Missing files always go to the single destination chosen by the user.
-        let Some(index) = self.missing.iter().position(|&m| m) else {
-            return Ok(());
-        };
-        let dir = self.files[index].parent().context(tr!("Missing model directory", "Нет папки модели"))?;
-        fs::create_dir_all(dir).with_context(|| {
-            tf!("Could not create {}. Choose another directory.",
-                "Не удалось создать {}. Выберите другую папку.",
-                dir.display()
-            )
-        })?;
-        let mut needed = self.missing_bytes();
-        for (i, asset) in ASSETS.iter().enumerate() {
-            if self.missing[i]
-                && let Ok(m) = dir
-                    .join(format!(".censor-{}.part", asset.name()))
-                    .metadata()
-                && m.len() <= asset.size
-            {
-                needed -= m.len();
-            }
+        let mut volumes = BTreeMap::<Vec<u16>, (PathBuf, u64)>::new();
+        for (i, path) in self.files.iter().enumerate().filter(|(i, _)| self.missing[*i]) {
+            let dir = path.parent().context(tr!("Missing model directory", "Нет папки модели"))?;
+            fs::create_dir_all(dir).with_context(|| tf!(
+                "Could not create {}. Choose another directory.",
+                "Не удалось создать {}. Выберите другую папку.", dir.display()
+            ))?;
+            // Canonicalize first so junctions and mounted volumes are checked at their target.
+            let dir = fs::canonicalize(dir)?;
+            let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+            let mut volume = vec![0_u16; 32768];
+            ensure!(
+                unsafe { GetVolumePathNameW(wide.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) } != 0,
+                tf!("Cannot inspect the model disk: {}. Choose another folder.",
+                    "Не удалось проверить диск моделей: {}. Выберите другую папку.", std::io::Error::last_os_error())
+            );
+            volume.truncate(volume.iter().position(|&c| c == 0).unwrap_or(volume.len()) + 1);
+            let mut flags = 0;
+            let mut filesystem = [0_u16; 32];
+            ensure!(
+                unsafe {
+                    GetVolumeInformationW(
+                        volume.as_ptr(), null_mut(), 0, null_mut(), null_mut(),
+                        &mut flags, filesystem.as_mut_ptr(), filesystem.len() as u32,
+                    )
+                } != 0,
+                tf!("Cannot inspect the model filesystem: {}. Choose another folder.",
+                    "Не удалось проверить файловую систему моделей: {}. Выберите другую папку.", std::io::Error::last_os_error())
+            );
+            let name = String::from_utf16_lossy(&filesystem[..filesystem.iter().position(|&c| c == 0).unwrap_or(filesystem.len())]);
+            ensure!(
+                name.eq_ignore_ascii_case("NTFS") && flags & 0x0040_0000 != 0,
+                tf!("The model folder uses {name}; downloads require NTFS with hard links. Choose an NTFS folder.",
+                    "Папка моделей находится на {name}; для загрузки нужна NTFS с жёсткими ссылками. Выберите папку на NTFS.")
+            );
+            let entry = volumes.entry(volume).or_insert((dir.clone(), 0));
+            let part = dir.join(format!(".censor-{}.part", ASSETS[i].name()));
+            let resumed = part.metadata().ok()
+                .filter(|m| m.is_file() && m.len() <= ASSETS[i].size && !part.is_symlink())
+                .map_or(0, |m| m.len());
+            entry.1 += ASSETS[i].size - resumed;
+
+            // Check permissions and real hard-link support before a multi-GB download.
+            let probe = tempfile::tempdir_in(&dir).with_context(|| tf!(
+                "Cannot write to {}. Choose a writable NTFS folder.",
+                "Нет доступа на запись в {}. Выберите доступную папку на NTFS.", dir.display()
+            ))?;
+            let source = probe.path().join("source");
+            fs::write(&source, b"probe")?;
+            fs::hard_link(&source, probe.path().join("link")).with_context(|| tf!(
+                "Hard links are unavailable in {}. Choose a writable NTFS folder.",
+                "Жёсткие ссылки недоступны в {}. Выберите доступную папку на NTFS.", dir.display()
+            ))?;
         }
-        let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
-        let mut available = 0;
-        if unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut available, null_mut(), null_mut()) }
-            != 0
-        {
+        for (volume, (dir, needed)) in volumes {
+            let mut available = 0;
+            ensure!(
+                unsafe { GetDiskFreeSpaceExW(volume.as_ptr(), &mut available, null_mut(), null_mut()) } != 0,
+                tf!("Cannot read free disk space: {}. Choose another folder.",
+                    "Не удалось определить свободное место: {}. Выберите другую папку.", std::io::Error::last_os_error())
+            );
             ensure!(
                 available >= needed,
-                tf!("Not enough space: {:.2} GB required, {:.2} GB available. Choose another folder.",
-                    "Недостаточно места. Нужно {:.2} ГБ, доступно {:.2} ГБ. Выберите другую папку.",
-                    needed as f64 / 1e9, available as f64 / 1e9)
+                tf!("Not enough space in {}: {:.2} GB required, {:.2} GB available. Choose another folder.",
+                    "Недостаточно места в {}: нужно {:.2} ГБ, доступно {:.2} ГБ. Выберите другую папку.",
+                    dir.display(), needed as f64 / 1e9, available as f64 / 1e9)
             );
         }
         Ok(())
@@ -502,6 +582,7 @@ mod tests {
             selected: true,
             missing: [false; 5],
             conflict: None,
+            extra: serde_json::json!({"device":"cpu", "mmap":false, "int8":false}),
         };
         let mut config = QwenConfig {
             backend: "command".into(),
@@ -529,6 +610,27 @@ mod tests {
             assert_eq!(paths[asset.key], file.display().to_string());
         }
         Ok(())
+    }
+
+    #[test]
+    fn discovery_keeps_context_settings_without_changing_config() {
+        let config = QwenConfig {
+            comfyui_extra: serde_json::json!({"device":"CUDA1", "mmap":false, "int8":false, "vae_tile":256}),
+            ..Default::default()
+        };
+        let before = config.comfyui_extra.clone();
+        let pack = Pack::discover(Path::new("no-models"), None, &config);
+        assert_eq!(pack.extra, before);
+        assert_eq!(config.comfyui_extra, before);
+    }
+
+    #[tokio::test]
+    async fn invalid_extra_is_rejected_before_hardware_or_downloads() {
+        let files = std::array::from_fn(|i| Path::new("no-models").join(ASSETS[i].name()));
+        let mut pack = Pack::inspect(files, false);
+        pack.extra = serde_json::json!([]);
+        let error = pack.install(|_| panic!("must validate extra before setup")).await.unwrap_err();
+        assert!(error.to_string().contains("JSON"));
     }
 
     #[test]

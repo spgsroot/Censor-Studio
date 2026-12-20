@@ -188,7 +188,7 @@ pub struct DetectionConfig {
     pub adaptive_mask: bool,
     pub use_model: bool,
     pub model_path: Option<PathBuf>,
-    /// "auto", "cuda", "cuda:0" or "cpu".
+    /// Detection and LaMa Manga: "auto", "cuda", "cuda:0" or "cpu".
     pub device: String,
     pub min_region_area: u32,
     /// Merge region boxes that are closer than this many pixels.
@@ -216,7 +216,7 @@ impl Default for DetectionConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct QwenConfig {
-    /// "native" (local Qwen-Image 2.1 via stable-diffusion.cpp), "fill"
+    /// "lama" (bundled LaMa Manga), "native" (Qwen via stable-diffusion.cpp), "fill"
     /// (preview), "comfyui" or "command".
     pub backend: String,
     pub prompt: String,
@@ -259,7 +259,7 @@ impl Default for QwenConfig {
             "Remove the white censorship strokes and reconstruct the original artwork. Match surrounding line art, shading, anatomy and composition exactly.".into(),
         );
         Self {
-            backend: "native".into(),
+            backend: "lama".into(),
             prompt: "Remove the censorship and reconstruct the original artwork. Match surrounding line art, shading, anatomy and composition exactly.".into(),
             negative_prompt: "text, watermark, signature, blurry, low quality, jpeg artifacts, mosaic, censorship, black bars, extra limbs".into(),
             prompts,
@@ -598,6 +598,14 @@ pub struct InpaintReport {
     pub windows: usize,
     pub regions: usize,
     pub backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onnx_provider: Option<String>,
+    #[serde(default)]
+    pub retried_windows: usize,
+    #[serde(default)]
+    pub selected_retries: usize,
+    #[serde(default)]
+    pub texture_windows: usize,
     pub duration_ms: u128,
     pub warnings: Vec<String>,
 }
