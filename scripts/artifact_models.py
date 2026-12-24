@@ -40,7 +40,12 @@ def load_detector(name, model_dir, device):
     if not path.is_file():
         raise FileNotFoundError(f"{name}: missing local checkpoint {path}")
     if device == "auto":
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        if torch.cuda.is_available():
+            device = "cuda"
+        elif name.startswith("hadm-") and torch.backends.mps.is_available():
+            device = "mps"
+        else:
+            device = "cpu"
     if name == "vst" and device not in ("cuda", "cuda:0"):
         raise ValueError("The official PAL4VST export requires cuda:0")
     if name.startswith("hadm-"):
@@ -199,6 +204,8 @@ def main():
         try:
             model = load_detector(name, args.model_dir, args.device)
             reports[name] = inspect(model, name, original, result, mask)
+            if name.startswith("hadm-"):
+                reports[name]["device"] = str(model.device)
             reports[name]["elapsed_ms"] = round((time.perf_counter() - start) * 1000)
         except Exception as e:
             reports[name] = {"error": f"{type(e).__name__}: {str(e)[-700:]}"}

@@ -191,9 +191,14 @@ pub(super) fn white_bar_mask(image: &RgbImage) -> GrayImage {
     }
     base.mark_large_regions();
     let mut selected_pixels = Vec::new();
-    for config in PASSES {
-        let planes = if config.exclude_large { &base } else { &tolerant };
-        selected_pixels.extend(run_pass(planes, &white_index, &config));
+    // Only passes with identical input planes, angles and opening kernels
+    // can share the rotated components. Keep their classifiers independent.
+    for group in PASSES.chunk_by(|a, b| {
+        a.exclude_large == b.exclude_large && a.orientations == b.orientations
+            && a.rect_length == b.rect_length && a.rect_thickness == b.rect_thickness
+    }) {
+        let planes = if group[0].exclude_large { &base } else { &tolerant };
+        selected_pixels.extend(run_passes(planes, &white_index, group));
     }
     drop(tolerant);
     let mut tight = solid_stacks(&base, &white_index);
@@ -364,34 +369,44 @@ fn grow_separate_strokes(mask: &GrayImage, grow: u8) -> GrayImage {
     grown
 }
 
-/// Runs one candidate-generation pass and returns the pixels of every bar
-/// belonging to a selected stack.
-fn run_pass(planes: &Planes, white_index: &WhiteIndex, config: &Config) -> Vec<u32> {
-    let limits = Limits::new(planes.scale, config);
-    // Limit concurrent rotated buffers on large pages even on many-core hosts.
+type Strips = Vec<Vec<u32>>;
+
+/// Collect strips in orientation order and score each pass separately.
+fn run_passes(planes: &Planes, white_index: &WhiteIndex, configs: &[Config]) -> Vec<u32> {
+    let limits: Vec<_> = configs.iter().map(|c| Limits::new(planes.scale, c)).collect();
+    let angles = configs[0].orientations;
+    // Rotated area <= side²/2. Budget two byte planes and one u16 label
+    // plane per pass, even when all classifiers accept some components.
     const BUFFER_BUDGET: usize = 400 * 1024 * 1024;
-    let side = planes.width + planes.height + 4;
-    let max_parallel = (BUFFER_BUDGET / (2 * side * side)).clamp(1, config.orientations);
-    let batch = config
-        .orientations
-        .div_ceil(config.orientations.div_ceil(max_parallel));
-    let mut strips = Vec::new();
-    for first in (0..config.orientations).step_by(batch) {
-        let chunk: Vec<_> = (first..(first + batch).min(config.orientations))
+    let side = planes.width + planes.height + 5;
+    let max_parallel = (BUFFER_BUDGET / ((1 + limits.len()) * side * side)).clamp(1, angles);
+    let batch = angles.div_ceil(angles.div_ceil(max_parallel));
+    let mut strips = vec![Strips::new(); limits.len()];
+    for first in (0..angles).step_by(batch) {
+        let chunk: Vec<_> = (first..(first + batch).min(angles))
             .into_par_iter()
-            .map(|index| {
-                directional_strips(
-                    planes,
-                    config,
-                    &limits,
-                    180.0 * index as f64 / config.orientations as f64,
-                )
-            })
+            .map(|index| directional_strips(planes, &limits, 180.0 * index as f64 / angles as f64))
             .collect();
-        strips.extend(chunk.into_iter().flatten());
+        for direction in chunk {
+            for (pass, found) in strips.iter_mut().zip(direction) {
+                pass.extend(found);
+            }
+        }
     }
-    let groups = merge_strips(&strips, planes.width * planes.height);
-    let bars = measure_bars(groups, planes, white_index, &limits);
+    strips.into_iter().zip(&limits)
+        .flat_map(|(found, limits)| select_stacks(planes, white_index, limits, &found))
+        .collect()
+}
+
+fn select_stacks(
+    planes: &Planes,
+    white_index: &WhiteIndex,
+    limits: &Limits,
+    strips: &[Vec<u32>],
+) -> Vec<u32> {
+    let config = &limits.config;
+    let groups = merge_strips(strips, planes.width * planes.height);
+    let bars = measure_bars(groups, planes, white_index, limits);
     // A clipped flank cannot provide independent classifier evidence.
     let (edge_bars, bars): (Vec<_>, Vec<_>) = bars.into_iter().partition(|bar| {
         let border_pixels = bar
@@ -784,13 +799,10 @@ impl Frame {
     }
 }
 
-/// The strips whose direction is `degrees`, each as the page pixels it covers.
-fn directional_strips(
-    planes: &Planes,
-    config: &Config,
-    limits: &Limits,
-    degrees: f64,
-) -> Vec<Vec<u32>> {
+/// Strips per pass, keeping the original component order and label limit.
+fn directional_strips(planes: &Planes, passes: &[Limits], degrees: f64) -> Vec<Strips> {
+    let limits = &passes[0];
+    let config = &limits.config;
     let frame = Frame::new(planes.width, planes.height, degrees);
     let canvas = frame.rotate(planes);
 
@@ -814,32 +826,34 @@ fn directional_strips(
         limits.rect_thickness,
     );
 
-    let mut labels: Vec<u16> = Vec::new();
-    let mut count = 0usize;
+    let mut maps = vec![(Vec::new(), 0u16); passes.len()];
     each_component::<true>(&mut candidates, frame.width, frame.height, |pixels| {
-        if count < usize::from(u16::MAX)
-            && accepts_strip(&canvas, frame.width, frame.height, pixels, limits)
-        {
-            if labels.is_empty() {
-                labels = vec![0u16; frame.width * frame.height];
+        for ((labels, count), pass) in maps.iter_mut().zip(passes) {
+            if *count == u16::MAX || !accepts_strip(&canvas, frame.width, frame.height, pixels, pass) {
+                continue;
             }
-            count += 1;
+            if labels.is_empty() {
+                labels.resize(canvas.len(), 0u16);
+            }
+            *count += 1;
             for &pixel in pixels {
-                labels[pixel as usize] = count as u16;
+                labels[pixel as usize] = *count;
             }
         }
     });
-    if count == 0 {
-        return Vec::new();
-    }
     drop((canvas, candidates));
-    let mut regions = frame.project(&labels, count, planes.width, planes.height);
-    // Projected ink distorts thickness and flank measurements before RF scoring.
-    for pixels in &mut regions {
-        pixels.retain(|&pixel| planes.flags[pixel as usize] & WHITE != 0);
-    }
-    regions.retain(|pixels| !pixels.is_empty());
-    regions
+    maps.into_iter().map(|(labels, count)| {
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut regions = frame.project(&labels, usize::from(count), planes.width, planes.height);
+        // Projected ink distorts thickness and flank measurements before RF scoring.
+        for pixels in &mut regions {
+            pixels.retain(|&pixel| planes.flags[pixel as usize] & WHITE != 0);
+        }
+        regions.retain(|pixels| !pixels.is_empty());
+        regions
+    }).collect()
 }
 
 /// Morphological opening of the 0/1 `cells` by a `length` x `thickness`
@@ -1777,6 +1791,26 @@ mod tests {
             };
             Rgb([tone; 3])
         })
+    }
+
+    #[test]
+    fn shared_rotation_keeps_independent_pass_thresholds() {
+        let mut image = toned_page(480, 360);
+        paint_strokes(&mut image, &[60, 100, 140]);
+        for y in 200..207 {
+            for x in 250..410 {
+                image.put_pixel(x, y, Rgb([255; 3]));
+            }
+        }
+        let planes = Planes::new(&image, 1);
+        let limits = PASSES[1..].iter().map(|c| Limits::new(planes.scale, c)).collect::<Vec<_>>();
+        let grouped = directional_strips(&planes, &limits, 0.0);
+        assert!(!grouped[1].is_empty());
+        assert!(grouped[0].len() > grouped[1].len());
+        for (actual, pass) in grouped.iter().zip(&limits) {
+            let separate = directional_strips(&planes, std::slice::from_ref(pass), 0.0);
+            assert_eq!(*actual, separate[0]);
+        }
     }
 
     #[test]

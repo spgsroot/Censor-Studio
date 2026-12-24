@@ -27,6 +27,21 @@ fn models_dir() -> Option<PathBuf> {
     Some(root.join("censor-studio/models/artifacts"))
 }
 
+fn qa_python() -> std::ffi::OsString {
+    if let Some(python) = std::env::var_os("CENSOR_QA_PYTHON") {
+        return python;
+    }
+    // A Finder-launched app does not inherit the shell's virtual environment.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if let Some(home) = std::env::home_dir() {
+        let python = home.join(".local/share/censor-studio/venv/bin/python");
+        if python.is_file() {
+            return python.into_os_string();
+        }
+    }
+    "python".into()
+}
+
 fn installed(dir: Option<&Path>) -> Vec<String> {
     MODELS
         .iter()
@@ -135,7 +150,7 @@ pub(crate) fn audit_profile(detectors: &[String]) -> Result<String> {
     let worker = (!selected.is_empty()).then(|| {
         (
             std::env::var("CENSOR_QA_DEVICE").ok(),
-            std::env::var("CENSOR_QA_PYTHON").ok(),
+            qa_python().to_string_lossy().into_owned(),
             crate::versions::hash(include_bytes!("../../../scripts/artifact_models.py")),
             crate::versions::hash(include_bytes!("../../../scripts/hadm.py")),
         )
@@ -168,8 +183,7 @@ async fn neural(
     original.save(tmp.path().join("source.png"))?;
     result.save(tmp.path().join("result.png"))?;
     mask.save(tmp.path().join("mask.png"))?;
-    let python = std::env::var_os("CENSOR_QA_PYTHON").unwrap_or_else(|| "python".into());
-    let mut cmd = tokio::process::Command::new(python);
+    let mut cmd = tokio::process::Command::new(qa_python());
     cmd.current_dir(tmp.path())
         .args(["-I", "-B", "-X", "utf8", "artifact_models.py"])
         .args(["source.png", "result.png", "mask.png", "--detectors"])

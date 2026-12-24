@@ -721,7 +721,9 @@ pub fn generate(request: NativeRequest) -> Result<RgbImage> {
 
 /// Probe the driver only for diagnostics, not on every refresh of the offline UI.
 pub(crate) fn diagnostics(extra: &serde_json::Map<String, Value>) -> BTreeMap<String, String> {
-    let mut out = describe_paths(extra);
+    let out = describe_paths(extra);
+    #[cfg(windows)]
+    let mut out = out;
     #[cfg(windows)]
     {
         windows_hardware::describe_ram(&mut out);

@@ -413,8 +413,19 @@ pub fn overlay_selected(
 /// Manually created regions cover their whole bounding box, so an agent or the
 /// UI can add a region on an image that has no detector mask yet.
 pub fn region_mask(region: &Region, shared: &GrayImage) -> GrayImage {
+    let mut mask = GrayImage::new(shared.width(), shared.height());
+    union_region(&mut mask, region, shared);
+    mask
+}
+
+// Accumulate in place: ordinary detector boxes only need to visit their own
+// rows. Polygons and private masks still take precedence over the shared map.
+pub(crate) fn union_region(out: &mut GrayImage, region: &Region, shared: &GrayImage) {
+    debug_assert_eq!(out.dimensions(), shared.dimensions());
+    if out.is_empty() {
+        return;
+    }
     if let Some(vertices) = region.polygon.as_ref().filter(|p| !p.is_empty()) {
-        let mut mask = GrayImage::new(shared.width(), shared.height());
         let mut points: Vec<_> = vertices.iter()
             .map(|&[x, y]| Point::new(x as i32, y as i32))
             .collect();
@@ -423,32 +434,35 @@ pub fn region_mask(region: &Region, shared: &GrayImage) -> GrayImage {
             points.pop();
         }
         if points.len() >= 3 {
-            draw_polygon_mut(&mut mask, &points, Luma([255]));
+            draw_polygon_mut(out, &points, Luma([255]));
         }
-        return mask;
+        return;
     }
-    if let Some(mask) = &region.mask {
-        if mask.dimensions() == shared.dimensions() {
-            return mask.clone();
-        }
+    if let Some(mask) = &region.mask
+        && mask.dimensions() == shared.dimensions()
+    {
+        // Private pixels need not be confined to the current bbox.
+        union_pixels(out.as_mut(), mask.as_raw());
+        return;
     }
     let (width, height) = shared.dimensions();
     let bbox = clamp_bbox(region.bbox, width, height);
-    let mut mask = GrayImage::new(width, height);
-    let value = if region.kind == RegionKind::Manual { 255 } else { 0 };
     for y in bbox.y..bbox.bottom() {
-        for x in bbox.x..bbox.right() {
-            let pixel = if region.kind == RegionKind::Manual {
-                value
-            } else {
-                shared.get_pixel(x, y)[0]
-            };
-            if pixel != 0 {
-                mask.put_pixel(x, y, Luma([pixel]));
-            }
+        let start = y as usize * width as usize + bbox.x as usize;
+        let end = start + bbox.width as usize;
+        let row = &mut out.as_mut()[start..end];
+        if region.kind == RegionKind::Manual {
+            row.fill(255);
+        } else {
+            union_pixels(row, &shared.as_raw()[start..end]);
         }
     }
-    mask
+}
+
+fn union_pixels(dst: &mut [u8], src: &[u8]) {
+    for (target, &value) in dst.iter_mut().zip(src) {
+        *target = (*target).max(value);
+    }
 }
 
 /// Mask containing only the enabled regions.
@@ -456,10 +470,7 @@ pub fn enabled_mask(regions: &[Region], shared: &GrayImage) -> GrayImage {
     let (width, height) = shared.dimensions();
     let mut out = GrayImage::new(width, height);
     for region in regions.iter().filter(|region| region.enabled) {
-        let mask = region_mask(region, shared);
-        for (target, value) in out.pixels_mut().zip(mask.pixels()) {
-            target[0] = target[0].max(value[0]);
-        }
+        union_region(&mut out, region, shared);
     }
     out
 }
@@ -472,6 +483,37 @@ pub fn count_nonzero(mask: &GrayImage) -> u32 {
 mod tests {
     use super::*;
     use image::{GrayImage, Luma};
+
+    #[test]
+    fn union_preserves_soft_values_overrides_and_gaps_in_any_order() {
+        let shared = GrayImage::from_fn(9, 7, |x, y| Luma([(20 * y + x) as u8]));
+        let bbox = BBox { x: 2, y: 2, width: 10, height: 2 };
+        let mut detector = Region::new(RegionKind::BlackBar, bbox);
+        detector.mask = Some(GrayImage::new(1, 1)); // stale dimensions: use shared
+        let mut private = Region::new(RegionKind::Manual, bbox);
+        let mut map = GrayImage::new(9, 7);
+        map[(0, 0)] = Luma([37]);
+        map[(4, 2)] = Luma([170]);
+        private.mask = Some(map);
+        let mut polygon = private.clone();
+        polygon.polygon = Some(vec![[5, 1], [7, 1], [5, 3], [5, 1]]);
+        polygon.mask = Some(GrayImage::from_pixel(9, 7, Luma([255])));
+        let manual = Region::new(RegionKind::Manual, BBox { x: 1, y: 3, width: 3, height: 2 });
+        let mut disabled = manual.clone();
+        disabled.bbox.y = 5;
+        disabled.enabled = false;
+        let mut regions = [detector, private, polygon, manual, disabled];
+        let expected = GrayImage::from_fn(9, 7, |x, y| Luma([match (x, y) {
+            (1..=3, 3..=4) | (5..=7, 1) | (5..=6, 2) | (5, 3) => 255,
+            (0, 0) => 37,
+            (4, 2) => 170,
+            (2.., 2 | 3) => shared[(x, y)][0],
+            _ => 0,
+        }]));
+        assert_eq!(enabled_mask(&regions, &shared), expected);
+        regions.reverse();
+        assert_eq!(enabled_mask(&regions, &shared), expected);
+    }
 
     #[test]
     fn adaptive_padding_preserves_large_bars_and_separates_small_grids() {

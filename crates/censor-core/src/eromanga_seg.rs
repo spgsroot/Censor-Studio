@@ -1085,28 +1085,42 @@ fn flat_integral(image: &RgbImage, config: MosaicConfig) -> Vec<f32> {
     let after = config.flat_window - before - 1;
     let stride = width + 1;
     let mut integral = vec![0.0_f32; stride * (height + 1)];
+    // Min/max are separable. Reduce contiguous RGB rows first, then shift
+    // those extrema horizontally. The byte loops vectorize on Apple Silicon;
+    // only four scanlines of scratch are needed, even for large pages.
+    let bytes = width * 3;
+    let mut low = vec![0; bytes];
+    let mut high = vec![0; bytes];
+    let mut minimum = vec![0; bytes];
+    let mut maximum = vec![0; bytes];
     for y in 0..height {
-        let rows = y.saturating_sub(before)..=(y + after).min(height - 1);
+        let first = y.saturating_sub(before);
+        let last = (y + after).min(height - 1);
+        low.copy_from_slice(&raw[first * bytes..(first + 1) * bytes]);
+        high.copy_from_slice(&low);
+        for row in first + 1..=last {
+            let source = &raw[row * bytes..(row + 1) * bytes];
+            for i in 0..bytes {
+                low[i] = low[i].min(source[i]);
+                high[i] = high[i].max(source[i]);
+            }
+        }
+        minimum.copy_from_slice(&low);
+        maximum.copy_from_slice(&high);
+        for offset in 0..config.flat_window {
+            if offset == before {
+                continue;
+            }
+            let src = offset.saturating_sub(before) * 3;
+            let dst = before.saturating_sub(offset) * 3;
+            for i in 0..bytes.saturating_sub(src + dst) {
+                minimum[dst + i] = minimum[dst + i].min(low[src + i]);
+                maximum[dst + i] = maximum[dst + i].max(high[src + i]);
+            }
+        }
         let mut row_total = 0.0_f32;
         for x in 0..width {
-            let columns = x.saturating_sub(before)..=(x + after).min(width - 1);
-            let mut minimum = [u8::MAX; 3];
-            let mut maximum = [u8::MIN; 3];
-            let mut is_flat = true;
-            'window: for row in rows.clone() {
-                for column in columns.clone() {
-                    let offset = (row * width + column) * 3;
-                    for (channel, &sample) in raw[offset..offset + 3].iter().enumerate() {
-                        minimum[channel] = minimum[channel].min(sample);
-                        maximum[channel] = maximum[channel].max(sample);
-                        if maximum[channel] - minimum[channel] > config.flat_tolerance {
-                            is_flat = false;
-                            break 'window;
-                        }
-                    }
-                }
-            }
-            if is_flat {
+            if (3 * x..3 * x + 3).all(|i| maximum[i] - minimum[i] <= config.flat_tolerance) {
                 row_total += 1.0;
             }
             integral[(y + 1) * stride + x + 1] = integral[y * stride + x + 1] + row_total;
@@ -1272,6 +1286,41 @@ fn estimate_period(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flat_integral_matches_clipped_rgb_windows() {
+        for (width, height) in [(1, 1), (2, 5), (19, 13), (32, 17)] {
+            let image = RgbImage::from_fn(width, height, |x, y| {
+                image::Rgb([(x * 5) as u8, (y * 7) as u8, ((x * y) % 29) as u8])
+            });
+            for window in 1..=5 {
+                let config = MosaicConfig { flat_window: window, ..Default::default() };
+                let integral = flat_integral(&image, config);
+                let before = (window / 2) as u32;
+                let after = window as u32 - before - 1;
+                for y in 0..height {
+                    for x in 0..width {
+                        let mut lo = [255; 3];
+                        let mut hi = [0; 3];
+                        for j in y.saturating_sub(before)..=(y + after).min(height - 1) {
+                            for i in x.saturating_sub(before)..=(x + after).min(width - 1) {
+                                for c in 0..3 {
+                                    lo[c] = lo[c].min(image[(i, j)][c]);
+                                    hi[c] = hi[c].max(image[(i, j)][c]);
+                                }
+                            }
+                        }
+                        let flat = (0..3).all(|c| hi[c] - lo[c] <= config.flat_tolerance);
+                        let (x, y) = (x as usize, y as usize);
+                        assert_eq!(
+                            rect_average(&integral, width as usize, x, x + 1, y, y + 1),
+                            u8::from(flat) as f32,
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn faint_grid_is_recovered_without_masking_repeated_drawing_marks() {

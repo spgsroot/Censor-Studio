@@ -57,10 +57,7 @@ pub(crate) fn check(regions: &[Region], shared: &GrayImage, image: &RgbImage) ->
     }
     let mut union = GrayImage::new(image.width(), image.height());
     for r in &shapes {
-        let shape = mask::region_mask(r, shared);
-        for (out, &v) in union.iter_mut().zip(shape.iter()) {
-            *out = (*out).max(v);
-        }
+        mask::union_region(&mut union, r, shared);
     }
     check.manual_pixels = mask::count_nonzero(&union);
     if check.manual_pixels > 0 && u64::from(check.manual_pixels) * 2 >= union.len() as u64 {

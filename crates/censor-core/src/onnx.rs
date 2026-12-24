@@ -54,14 +54,19 @@ impl Provider {
         Ok(device.map_or(Self::Cpu, Self::Cuda))
     }
 
-    fn dispatch(self) -> Result<ep::ExecutionProviderDispatch> {
+    fn dispatch(self, model: &Path) -> Result<ep::ExecutionProviderDispatch> {
         Ok(match self {
             Self::Cpu => ep::CPU::default().with_arena_allocator(false).build(),
-            Self::CoreMl => ep::CoreML::default()
-                .with_model_format(ep::coreml::ModelFormat::MLProgram)
-                .with_compute_units(ep::coreml::ComputeUnits::All)
-                .with_static_input_shapes(true)
-                .build(),
+            Self::CoreMl => {
+                let mut provider = ep::CoreML::default()
+                    .with_model_format(ep::coreml::ModelFormat::MLProgram)
+                    .with_compute_units(ep::coreml::ComputeUnits::All)
+                    .with_static_input_shapes(true);
+                if let Some(dir) = lama_cache_dir(model) {
+                    provider = provider.with_model_cache_dir(dir.display());
+                }
+                provider.build()
+            }
             Self::Cuda(id) => {
                 preload_cuda()?;
                 ep::CUDA::default()
@@ -75,6 +80,23 @@ impl Provider {
         }
         .error_on_failure())
     }
+}
+
+// Core ML's graph key alone can survive a change of weights. Cache only the
+// self-contained LaMa graph, under its full digest, never external detector data.
+fn lama_cache_dir(model: &Path) -> Option<PathBuf> {
+    use sha2::{Digest, Sha256};
+    if runtime::lama_path().as_deref() != Some(model) {
+        return None;
+    }
+    let home = std::env::home_dir()?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut std::fs::File::open(model).ok()?, &mut hash).ok()?;
+    let dir = home
+        .join("Library/Caches/censor-studio/coreml")
+        .join(format!("{:x}", hash.finalize()));
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
 }
 
 fn preload_cuda() -> Result<()> {
@@ -114,7 +136,7 @@ fn session(model: &Path, provider: Provider) -> Result<Session> {
     drop(env);
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
     builder
-        .with_execution_providers([provider.dispatch()?])
+        .with_execution_providers([provider.dispatch(model)?])
         // LaMa exports a symbolic batch; Core ML requires static inputs and we run one crop at a time.
         .and_then(|b| b.with_dimension_override("batch", 1))
         .and_then(|b| b.with_intra_threads(threads))
